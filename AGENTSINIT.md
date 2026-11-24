@@ -129,10 +129,11 @@ first use.
 | Command | What it does | Time |
 |---|---|---|
 | `make ci-validate-everything` | chart metadata, locks, `.helmignore`, and `images.yaml` | under a second |
-| `make ci-tests` | unit tests for `ci.py` | about 10 seconds |
+| `make ci-tests` | pre-push tests, also run by `make pre-push` | about 10 seconds |
+| `make ci-tests-all` | post-push tests, including the pre-push tests, as run in CI | about 30 seconds |
 | `make ci-check-versions` | the version gate (see "What a change costs") | a few seconds |
 | `make check-locks` | every `Chart.lock` matches its `Chart.yaml` | under a second |
-| `make pre-push` | all of the above plus `git diff --check` | under 15 seconds |
+| `make pre-push` | pre-push tests, metadata, version and lock checks, and `git diff --check` | about 15 seconds |
 | `make build-chart SERVICE=<name>` | vendor dependencies, lint, and package one chart | a second or two |
 | `make build-helx-chart` | package the umbrella into `dist/charts` | depends on network |
 | `make docker-build SERVICE=<name>` | build one image as CI does | minutes |

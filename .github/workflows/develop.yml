@@ -24,7 +24,6 @@ env:
   CHART_REGISTRY: oci://ghcr.io/helxplatform/helm-charts
   COMMON_CHART: deploy/helm/helx-common/chart
   UMBRELLA_CHART: deploy/helm/helx-chart
-  CHANNEL: develop
 
 jobs:
   self-test:
@@ -43,8 +42,12 @@ jobs:
           python-version: '3.12'
       - name: Install CI requirements
         run: python -m pip install --requirement .github/requirements-ci.txt
-      - name: Run CI unit tests
-        run: python -m unittest discover -s .github/scripts -p 'test_*.py'
+      - name: Set up Helm for post-push tests
+        uses: azure/setup-helm@9bc31f4ebc9c6b171d7bfbaa5d006ae7abdb4310 # v5.0.1
+        with:
+          version: v3.18.6
+      - name: Run post-push tests
+        run: make ci-tests-all PYTHON=python
       - name: Validate CI configuration
         run: python .github/scripts/ci.py validate-config
       - name: Require chart and image version increases
@@ -142,6 +145,7 @@ jobs:
     timeout-minutes: 10
     outputs:
       matrix: ${{ steps.plan.outputs.matrix }}
+      image-tag: ${{ steps.plan.outputs.image-tag }}
     steps:
       - name: Check out complete history
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -154,15 +158,14 @@ jobs:
           python-version: '3.12'
       - name: Install CI requirements
         run: python -m pip install --requirement .github/requirements-ci.txt
-      # Every image is rebuilt because the candidate chart pins one shared
-      # develop-<sha> tag, which must resolve for every dependency image.
+      # Every image must exist under the same tag before the chart advances.
       - name: Create candidate image matrix
         id: plan
         env:
           COMMIT_SHA: ${{ github.sha }}
         run: >-
           python .github/scripts/ci.py image-matrix --all
-          --channel "$CHANNEL" --commit "$COMMIT_SHA"
+          --develop-commit "$COMMIT_SHA"
           --github-output "$GITHUB_OUTPUT"
 
   publish-images:
@@ -196,7 +199,9 @@ jobs:
 
   publish-candidate:
     name: Publish candidate umbrella
-    needs: publish-images
+    needs: [plan-images, publish-images]
+    env:
+      DEVELOP_IMAGE_TAG: ${{ needs.plan-images.outputs.image-tag }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     permissions:
@@ -210,6 +215,10 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
+      # An empty action input selects release packaging. Fail closed if the
+      # producer did not supply its tag; never publish a release from this job.
+      - name: Require the planned develop image tag
+        run: test -n "$DEVELOP_IMAGE_TAG"
       - name: Publish candidate umbrella
         id: candidate
         uses: ./.github/actions/publish-charts
@@ -219,8 +228,7 @@ jobs:
           registry: ${{ env.CHART_REGISTRY }}
           registry-username: ${{ github.actor }}
           registry-token: ${{ github.token }}
-          channel: ${{ env.CHANNEL }}
-          channel-commit: ${{ github.sha }}
+          develop-image-tag: ${{ env.DEVELOP_IMAGE_TAG }}
       - name: Summarize the candidate
         shell: bash
         env:
@@ -231,7 +239,7 @@ jobs:
           {
             echo "## Develop candidate \`$CHART_VERSION\`"
             echo
-            echo "Built from \`$COMMIT_SHA\`. Images pinned to \`$CHANNEL-${COMMIT_SHA:0:7}\`."
+            echo "Built from \`$COMMIT_SHA\`. Images pinned to \`$DEVELOP_IMAGE_TAG\`."
             echo
             echo '```bash'
             echo "helm registry login ghcr.io"

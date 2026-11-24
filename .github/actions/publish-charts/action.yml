@@ -6,7 +6,7 @@ inputs:
     description: Directory containing Chart.yaml
     required: true
   publish:
-    description: Publish or reuse the immutable chart version
+    description: Push the package (preflight immutable releases; replace develop candidates)
     required: false
     default: 'false'
   registry:
@@ -19,14 +19,8 @@ inputs:
   registry-token:
     description: GHCR token used for dependency pulls and optional publication
     required: true
-  channel:
-    description: >-
-      Candidate channel name. When set, the umbrella is built from the local
-      tree and published as a mutable <version>-<channel> prerelease.
-    required: false
-    default: ''
-  channel-commit:
-    description: Commit whose images the candidate pins
+  develop-image-tag:
+    description: Build the -develop umbrella with this tag from the successful image matrix
     required: false
     default: ''
 
@@ -36,9 +30,9 @@ outputs:
     value: ${{ steps.chart.outputs.package }}
   published:
     description: Whether this run pushed a new chart version
-    value: ${{ inputs.channel != '' || steps.preflight.outputs.publish-needed == 'true' }}
+    value: ${{ steps.push.outcome == 'success' }}
   chart-version:
-    description: Version of the packaged chart, including any channel prerelease
+    description: Version of the packaged chart; <version>-develop for a develop candidate
     value: ${{ steps.chart.outputs.chart-version }}
 
 runs:
@@ -70,15 +64,17 @@ runs:
       shell: bash
       env:
         CHART_DIR: ${{ inputs.chart-dir }}
-        CHART_CHANNEL: ${{ inputs.channel }}
-        CHART_CHANNEL_COMMIT: ${{ inputs.channel-commit }}
-      run: bash .github/scripts/helm-build-chart.sh "$CHART_DIR"
+        DEVELOP_IMAGE_TAG: ${{ inputs.develop-image-tag }}
+      run: |
+        args=("$CHART_DIR")
+        if [[ -n "$DEVELOP_IMAGE_TAG" ]]; then args+=(--develop-images "$DEVELOP_IMAGE_TAG"); fi
+        bash .github/scripts/helm-build-chart.sh "${args[@]}"
 
-    # Candidate channels are deliberately mutable, so the immutability preflight
+    # Develop candidates are deliberately mutable, so the immutability preflight
     # only guards released versions.
     - name: Check immutable chart version
       id: preflight
-      if: inputs.publish == 'true' && inputs.channel == ''
+      if: inputs.publish == 'true' && inputs.develop-image-tag == ''
       shell: bash
       env:
         CHART_DIR: ${{ inputs.chart-dir }}
@@ -87,9 +83,10 @@ runs:
       run: bash .github/scripts/helm-preflight.sh "$REGISTRY" "$CHART_DIR" "$PACKAGE"
 
     - name: Publish chart
+      id: push
       if: >-
         inputs.publish == 'true'
-        && (inputs.channel != '' || steps.preflight.outputs.publish-needed == 'true')
+        && (inputs.develop-image-tag != '' || steps.preflight.outputs.publish-needed == 'true')
       shell: bash
       env:
         PACKAGE: ${{ steps.chart.outputs.package }}

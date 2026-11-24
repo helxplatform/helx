@@ -68,16 +68,17 @@ in the right group no matter where it sits in the file. Comments cannot expand
 
 | Command | What it does |
 | --- | --- |
-| `make pre-push` | Every check CI will run that can run locally |
+| `make pre-push` | Run the tests and checks required before pushing |
 | `make ci-validate-everything` | Validate every chart, lock, `.helmignore`, image definition, and Dockerfile |
 | `make ci-check-versions` | Run the version gate the way CI will |
-| `make ci-tests` | Run the CI suite's own unit tests |
+| `make ci-tests` | Run the pre-push tests only |
+| `make ci-tests-all` | Run the post-push suite as CI does: the pre-push tests plus the additional tests |
 | `make sync-locks` | Regenerate every `Chart.lock` from its `Chart.yaml`; resolves and stages lock-only merge conflicts |
 | `make check-locks` | Verify every lock without writing |
 | `make build-chart SERVICE=<name>` | Vendor dependencies, lint, and package one service chart |
 | `make build-helx-chart` | Package the umbrella chart |
 | `make docker-build SERVICE=<name>` | Build one service image as CI builds it |
-| `make candidate-version` | Print the version the candidate channel publishes under |
+| `make candidate-version` | Predict the `-develop` chart version from this checkout (no fetch or registry lookup) |
 | `make helm-deploy-from-ghcr` | Deploy the current `develop` candidate from GHCR |
 | `make helm-deploy-from-local` | Deploy the umbrella chart `make build-helx-chart` packaged |
 | `make uninstall-release RELEASE=<name>` | Uninstall a release and delete the storage and credentials Helm leaves behind |
@@ -89,7 +90,7 @@ in the right group no matter where it sits in the file. Comments cannot expand
 make pre-push
 ```
 
-That runs the unit tests, `validate-config`, the version gate, the lock check,
+That runs the pre-push tests, `validate-config`, the version gate, the lock check,
 and a whitespace check. `make setup` also points `core.hooksPath` at
 [`.githooks/`](.githooks), so `git push` runs the same checks. No package
 manager, nothing downloaded. Bypass a single push with
@@ -98,8 +99,8 @@ manager, nothing downloaded. Bypass a single push with
 The umbrella chart's version only has to sit **above the last release**, not
 increase on every change. So the first pull request after a release picks the
 next version — patch, minor, or major, whichever fits — and later pull requests
-leave it alone. Raising it starts publishing a new `<version>-develop` candidate
-channel; `make candidate-version` tells you which is current. Umbrella
+leave it alone. Once that increase lands on `develop`, CI publishes the next
+successful candidate under the new `<version>-develop` name. Umbrella
 dependency pins still have to move with the charts they point at.
 
 The version gate compares against `develop` by default and includes uncommitted
@@ -176,8 +177,9 @@ make candidate-version
 
 `CHART_VERSION=<version>` deploys any other published umbrella version
 instead, such as a release. Because a candidate is republished under the same
-version on every push, you get whatever CI published last; a `develop` run
-still in progress has not replaced it yet.
+version until the umbrella version changes, you get the last successful publish
+at that version. Right after a bump, the version inferred from `origin/develop`
+might not have been published yet.
 
 Before deploying it prints the chart, version, release, context, namespace, and
 values files, reminds you to be logged in to GHCR, and asks for a `y`
@@ -276,10 +278,19 @@ anywhere.
    make build-helx-chart
    ```
 
-   Every umbrella dependency already resolves from your working tree, so this
-   picks up your modified charts. Passing `SERVICES` additionally writes your
-   image tag into the packaged values for **only those services** — everything
-   else stays on its released `v<appVersion>`. No `--set` flags needed.
+   With `SERVICES` set, this packages the umbrella as `<version>-local`. Matching
+   service charts come from your working tree by name. Only the selected services'
+   images are pinned to `TAG`; other tags keep their chart defaults. Here
+   `SERVICES=all` pins every image the umbrella depends on, so a service that
+   builds an image the umbrella doesn't deploy is skipped. With `SERVICES`
+   unset, the package keeps the plain umbrella version and uses a local chart
+   only when it matches the locked name and version.
+
+   To test chart edits without rebuilding any images, use the tag from a successful
+   develop run, e.g. `make build-helx-chart SERVICES=all TAG=develop-b27f1fa`
+   (leave `IMAGE_REGISTRY` unset for Harbor). This still produces a `-local` chart;
+   it doesn't check out that commit or deploy CI's chart. Unset the retired
+   `CHANNEL`, `CHART_CHANNEL` and `CHART_CHANNEL_COMMIT` variables in old scripts.
 
    "Released" means built from `main`, because `v*` images are only built
    when `main` is pushed. A service whose image change has merged into
@@ -290,9 +301,8 @@ anywhere.
    point it at one that exists, such as the `develop-<short-sha>` image CI
    built for a `develop` commit.
 
-   `SERVICES` rewrites image tags and nothing else. It does not set
-   `enabled: true` for the services you name or `enabled: false` for the rest —
-   the ones you leave out are still installed, just on their released images.
+   `SERVICES` does not set `enabled: true` for the services you name or
+   `enabled: false` for the rest. Omitting a service does not disable it.
    What gets deployed is decided only by the `<name>.enabled` values in
    [`deploy/helm/helx-chart/values.yaml`](deploy/helm/helx-chart/values.yaml)
    and whatever your own `--values` file says. To install just what you
@@ -598,14 +608,17 @@ leaves the umbrella pin stale, which is a failure this will catch.
 
 ### Working on the CI itself
 
-The logic lives in `.github/scripts/ci.py` and is unit tested. If you change it:
+**Pre-push tests** (`make ci-tests`) are required before pushing and run as part
+of `make pre-push`. The **post-push suite** (`make ci-tests-all`) reruns those
+same tests and adds the checks that can wait until CI, such as packaging and
+rendering charts. You can run it locally before pushing if you want CI coverage:
 
 ```bash
-make ci-tests
+make ci-tests-all
 make ci-validate-everything
 ```
 
-CI runs both before it touches a registry.
+The post-push tests need Helm on `PATH`, but no cluster or registry credentials.
 
 Workflow YAML itself is linted by `actionlint` in CI only — there is no local
 target, since workflow files change rarely and CI gates them on every pull

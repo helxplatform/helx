@@ -16,23 +16,14 @@ readonly PYTHON
 readonly COMMON_CHART="deploy/helm/helx-common/chart"
 readonly UMBRELLA_CHART="deploy/helm/helx-chart"
 
-# Candidate channels publish a mutable prerelease chart that tracks a branch.
-# In this mode local charts win over locked versions and images are pinned to
-# the commit being built, so the archive always describes the current tree.
-readonly CHANNEL="${CHART_CHANNEL:-}"
-readonly CHANNEL_COMMIT="${CHART_CHANNEL_COMMIT:-}"
-# Optional: limit the image pins to these components, use a literal tag
-# instead of <channel>-<short-sha>, and point those images at a registry other
-# than the one in .github/ci/images.yaml. All three are for local builds where
-# only a few services were rebuilt; CI leaves them empty, pins everything, and
-# stays on Harbor.
-readonly CHANNEL_SERVICES="${CHART_CHANNEL_SERVICES:-}"
-readonly CHANNEL_IMAGE_TAG="${CHART_IMAGE_TAG:-}"
-readonly CHANNEL_IMAGE_REGISTRY="${CHART_IMAGE_REGISTRY:-}"
-
-candidate_mode() {
-  [[ -n "$CHANNEL" ]]
-}
+# Set only by the caller's arguments, never by an exported channel or tag.
+# Both image-pinned modes package dependency charts from the checkout by name.
+# An empty services list pins every image the umbrella depends on; a named
+# list must name only umbrella dependencies.
+build_kind=plain
+image_tag=''
+services=''
+image_registry=''
 
 chart_field() {
   "$PYTHON" .github/scripts/ci.py chart-field "$1" "$2"
@@ -52,7 +43,7 @@ find_local_chart() {
     [[ -f "$chart_file" ]] || continue
     candidate=${chart_file%/Chart.yaml}
     [[ "$(chart_field "$candidate" name)" == "$name" ]] || continue
-    if candidate_mode || [[ "$(chart_field "$candidate" version)" == "$version" ]]; then
+    if [[ "$build_kind" != plain || "$(chart_field "$candidate" version)" == "$version" ]]; then
       printf '%s\n' "$candidate"
       return 0
     fi
@@ -147,14 +138,9 @@ apply_candidate_values() {
   # shellcheck disable=SC2064
   trap "mv -f '$backup' '$values'; rmdir '$backup_dir' 2>/dev/null || true" EXIT
 
-  local -a arguments=(
-    --channel "$CHANNEL"
-    --commit "$CHANNEL_COMMIT"
-    --merge-into "$values"
-  )
-  [[ -n "$CHANNEL_SERVICES" ]] && arguments+=(--services "$CHANNEL_SERVICES")
-  [[ -n "$CHANNEL_IMAGE_TAG" ]] && arguments+=(--tag "$CHANNEL_IMAGE_TAG")
-  [[ -n "$CHANNEL_IMAGE_REGISTRY" ]] && arguments+=(--registry "$CHANNEL_IMAGE_REGISTRY")
+  local -a arguments=(--tag "$image_tag" --merge-into "$values")
+  [[ -n "$services" ]] && arguments+=(--services "$services")
+  [[ -n "$image_registry" ]] && arguments+=(--registry "$image_registry")
 
   "$PYTHON" .github/scripts/ci.py candidate-values "${arguments[@]}"
 }
@@ -198,7 +184,7 @@ package_chart() {
   else
     package_dir=$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/helm-package.XXXXXX")
   fi
-  if candidate_mode; then
+  if [[ "$build_kind" != plain ]]; then
     helm package "$chart_dir" --destination "$package_dir" --version "$chart_version"
   else
     helm package "$chart_dir" --destination "$package_dir"
@@ -209,10 +195,8 @@ package_chart() {
     return 1
   }
 
-  # A caller cannot name the archive itself: a candidate build derives the
-  # version from the channel and commit, so only this script knows it by the
-  # time packaging is done. Leave a pointer named after the chart directory,
-  # which callers do know statically, holding the path just written.
+  # Local deploy installs the last successful package, regardless of what is
+  # currently checked out or which images the caller selected at build time.
   if [[ -n "${CHART_PACKAGE_DIR:-}" ]]; then
     pointer="$package_dir/.$(basename "${chart_dir%/}").path"
     printf '%s\n' "$package" > "$pointer"
@@ -230,8 +214,35 @@ package_chart() {
 }
 
 main() {
-  local chart_dir=${1:?usage: helm-build-chart.sh CHART_DIR}
+  local usage='usage: helm-build-chart.sh CHART_DIR [--local-images TAG "SERVICES"|all [REGISTRY] | --develop-images TAG]'
+  local chart_dir=${1:?"$usage"}
   local chart_name chart_version
+  shift
+  if (( $# )); then
+    case "$1" in
+      --local-images)
+        if (( $# < 3 || $# > 4 )) || [[ ! $3 =~ [^[:space:]] ]]; then
+          echo "$usage" >&2; return 1
+        fi
+        build_kind=local
+        # 'all' leaves services empty, so it pins exactly what --develop-images
+        # pins. Expanding it to every image in images.yaml would also name
+        # images the umbrella does not deploy, which candidate-values rejects.
+        if [[ $3 != all ]]; then services=$3; fi
+        image_registry=${4:-}
+        ;;
+      --develop-images)
+        (( $# == 2 )) || { echo "$usage" >&2; return 1; }
+        build_kind=develop
+        ;;
+      *) echo "$usage" >&2; return 1 ;;
+    esac
+    image_tag=${2:?An image-pinned build needs a literal image tag}
+    if [[ "${chart_dir%/}" != "$UMBRELLA_CHART" ]]; then
+      echo "::error::Image pins only apply to $UMBRELLA_CHART, not $chart_dir" >&2
+      return 1
+    fi
+  fi
 
   [[ "$chart_dir" != *..* && -f "$chart_dir/Chart.yaml" ]] || {
     echo "::error::Invalid chart directory: $chart_dir" >&2
@@ -242,18 +253,9 @@ main() {
   chart_version=$(chart_field "$chart_dir" version)
   prepare_dependencies "$chart_dir"
 
-  if candidate_mode; then
-    if [[ -z "$CHANNEL_COMMIT" ]]; then
-      echo "::error::CHART_CHANNEL requires CHART_CHANNEL_COMMIT" >&2
-      exit 1
-    fi
-    # Candidate value overrides are umbrella-shaped, so refuse any other chart.
-    if [[ "${chart_dir%/}" != "$UMBRELLA_CHART" ]]; then
-      echo "::error::CHART_CHANNEL only applies to $UMBRELLA_CHART, not $chart_dir" >&2
-      exit 1
-    fi
+  if [[ "$build_kind" != plain ]]; then
     chart_version=$("$PYTHON" .github/scripts/ci.py candidate-version \
-      --channel "$CHANNEL" --chart-dir "$chart_dir")
+      --kind "$build_kind" --chart-dir "$chart_dir")
     apply_candidate_values "$chart_dir"
   fi
 

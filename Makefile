@@ -64,14 +64,23 @@ COMMON_CHART                    ?= deploy/helm/helx-common/chart
 # line.
 BASE                            ?= develop
 CHECK_VERSIONS_FLAGS            ?= --include-untracked
-CHANNEL                         ?= develop
 SERVICE                         ?=
-CHART_CHANNEL                   ?=
-CHART_CHANNEL_COMMIT            ?=
 HOOKS_PATH                      ?= .githooks
 
-# Local image builds. SERVICES names the services you rebuilt; only those get
-# pinned in the umbrella, so everything else stays on its released tag.
+# Reject stale chart settings even when explicitly empty. Scope this check to
+# choosing an umbrella chart: a leftover export need not block help or service work.
+ifneq ($(filter build-helx-chart candidate-version helm-deploy-from-ghcr helm-deploy-from-local,$(MAKECMDGOALS)),)
+override _retired_chart_settings := $(filter CHANNEL CHART_CHANNEL CHART_CHANNEL_COMMIT \
+    CHART_CHANNEL_SERVICES CHART_IMAGE_TAG CHART_IMAGE_REGISTRY,$(.VARIABLES))
+ifneq ($(_retired_chart_settings),)
+$(error Unset retired setting(s): $(_retired_chart_settings). For local pins use SERVICES and TAG \
+    (e.g. SERVICES=all TAG=develop-b27f1fa), optionally IMAGE_REGISTRY; the chart is <version>-local. \
+    Drop the channel for develop, or deploy another published version with helm-deploy-from-ghcr CHART_VERSION=<version>)
+endif
+endif
+
+# Local image builds. SERVICES selects managed images by component, including
+# its variants. Unselected images keep their chart defaults.
 # SERVICES=all stands in for every service that builds an image, so the whole
 # list does not have to be typed out; it cannot be mixed with service names.
 SERVICES                        ?=
@@ -109,10 +118,8 @@ IMAGE_PLATFORM                  ?= linux/amd64
 # naming the archive each build produced. Only the local targets set this; CI
 # reads the path out of $$GITHUB_OUTPUT and keeps using a scratch directory.
 CHART_DIST                      ?= dist/charts
-# The pointer build-helx-chart writes and helm-deploy-from-local reads. It is
-# named after the chart directory because that is the one part of the archive's
-# identity known before the build runs -- a candidate build derives its version
-# from the channel and commit, so the file name is not predictable.
+# The builder records the archive path under a stable name. Local deploy reads
+# it rather than guessing a filename from this checkout's version or SERVICES.
 UMBRELLA_PACKAGE_POINTER         = $(CHART_DIST)/.$(notdir $(UMBRELLA_CHART)).path
 # Release the helm-deploy-* targets install or upgrade, and where they put it.
 # An empty NAMESPACE means whatever namespace the current kubectl context
@@ -121,12 +128,9 @@ UMBRELLA_PACKAGE_POINTER         = $(CHART_DIST)/.$(notdir $(UMBRELLA_CHART)).pa
 RELEASE                         ?= helx
 NAMESPACE                       ?=
 # Where helm-deploy-from-ghcr pulls the umbrella chart from, and which version.
-# An empty CHART_VERSION means the current CHANNEL candidate. CI publishes the
-# develop channel from the develop branch, so that version is read from the
-# umbrella's Chart.yaml on origin/<CHANNEL>, never from the working tree: a
-# branch can carry an umbrella version the channel never published, or one it
-# has since abandoned. Set CHART_VERSION to deploy any other published version,
-# such as a release.
+# With no CHART_VERSION, predict the develop candidate from origin/develop,
+# not from this checkout or a registry query. Fetch first; if that fails, warn
+# and try the cached ref. An exact published version skips Git lookup entirely.
 CHART_REGISTRY                  ?= oci://ghcr.io/helxplatform/helm-charts
 CHART_VERSION                   ?=
 # The host alone -- ghcr.io for the default -- since Helm logs in to a host,
@@ -225,7 +229,7 @@ CLUSTER_NAME                    ?=
         ci-pip-install \
         ci-validate-everything \
         ci-check-versions \
-        ci-tests \
+        ci-tests ci-tests-all \
         build-chart \
         locked-deps \
         candidate-version \
@@ -296,7 +300,7 @@ help-all-vars:
 	@echo '  BOOTSTRAP_PYTHON=<path>  Python used to create the virtualenv.'
 	@echo '                           Default: python3.'
 	@echo '  SERVICE=<name>           Required by per-service targets (make help-build).'
-	@echo '  SERVICES="a b"           Services rebuilt locally; only these get pinned.'
+	@echo '  SERVICES="a b"           Components whose managed images get pinned.'
 	@echo '  SERVICES=all             Every service that builds an image.'
 	@echo '  TAG=<tag>                Image tag to build, push, and pin.'
 	@echo '                           Default: test-<short-sha>.'
@@ -310,7 +314,7 @@ help-all-vars:
 	@echo '  NAMESPACE=<ns>           Namespace to deploy into or uninstall from.'
 	@echo '                           Default: current kubectl context namespace.'
 	@echo '  CHART_VERSION=<version>  Umbrella version helm-deploy-from-ghcr deploys.'
-	@echo '                           Default: current CHANNEL candidate.'
+	@echo '                           Default: develop candidate from origin/develop.'
 	@echo '  CHART_REGISTRY=<oci-url> Where helm-deploy-from-ghcr pulls the umbrella;'
 	@echo '                           chart-registry-login logs in to its host.'
 	@echo '                           Default: oci://ghcr.io/helxplatform/helm-charts.'
@@ -327,10 +331,6 @@ help-all-vars:
 	@echo '  BASE=<ref>               Base revision for ci-check-versions.'
 	@echo '                           Default: develop.'
 	@echo '  CHECK_VERSIONS_FLAGS=    Extra flags for ci-check-versions.'
-	@echo '  CHANNEL=<name>           Candidate channel name. Default: develop.'
-	@echo '  CHART_CHANNEL=<name>     Build the umbrella as a candidate for this channel.'
-	@echo '  CHART_CHANNEL_COMMIT=    Commit whose images the candidate pins.'
-	@echo '                           Default: HEAD.'
 	@echo '  HOOKS_PATH=<path>        Git hooks directory. Default: .githooks.'
 	@echo '  FORCE=1                  Let chart mirrors overwrite uncommitted work.'
 	@echo
@@ -945,11 +945,17 @@ ci-check-versions: $(PYTHON_READY)
 		echo "warning: could not fetch origin main; the release floor may be stale." >&2
 	@$(PYTHON) $(CI_SCRIPT) check-versions --base "$(BASE)" $(CHECK_VERSIONS_FLAGS)
 
-# ci-tests: Run the unit tests for the CI helpers. [PYTHON, VENV]
+# ci-tests: Run the pre-push tests. [PYTHON, VENV]
 ci-tests: $(PYTHON_READY)
 	@$(PYTHON) -m unittest discover -s .github/scripts -p 'test_*.py'
 
-# pre-push: Every check CI will run that can run locally.
+# ci-tests-all: Run the post-push tests as CI does, including the pre-push tests.
+# Requires Helm on PATH. [PYTHON, VENV]
+ci-tests-all: ci-tests
+	@command -v helm >/dev/null || { echo 'ci-tests-all requires Helm on PATH.' >&2; exit 1; }
+	@$(PYTHON) -m unittest discover -s .github/scripts -p 'integration_*.py'
+
+# pre-push: Run pre-push tests, validate metadata, check versions and locks, and check whitespace.
 # [BASE, CHECK_VERSIONS_FLAGS, PYTHON, VENV]
 pre-push: ci-tests ci-validate-everything ci-check-versions check-locks
 	@git diff --check
@@ -1057,10 +1063,10 @@ locked-deps: $(PYTHON_READY)
 	$(call require-service)
 	@$(PYTHON) $(CI_SCRIPT) locked-dependencies "services/$(SERVICE)/chart"
 
-# candidate-version: Print the chart version a candidate channel publishes
-# under. [CHANNEL, PYTHON, VENV]
+# candidate-version: Predict the -develop name from this checkout, without
+# looking up the published chart or fetching origin/develop. [PYTHON, VENV]
 candidate-version: $(PYTHON_READY)
-	@$(PYTHON) $(CI_SCRIPT) candidate-version --channel "$(CHANNEL)"
+	@$(PYTHON) $(CI_SCRIPT) candidate-version
 
 # build-common-chart: Vendor dependencies, lint, and package the shared
 # library chart. It lives outside services/, so build-chart cannot reach it.
@@ -1076,6 +1082,21 @@ docker-build:
 		echo "services/$(SERVICE) has no Dockerfile; it is chart-only"; exit 1; \
 	fi
 	@docker build --platform "$(IMAGE_PLATFORM)" -f "services/$(SERVICE)/Dockerfile" "services/$(SERVICE)"
+
+##@ local-dev Choosing a chart
+##> Package this checkout with chart defaults:
+##>   make build-helx-chart
+##> Pin just the ui image in a -local chart:
+##>   make build-helx-chart SERVICES=ui TAG=test-login
+##> Test chart edits with managed images from a successful develop run:
+##>   make build-helx-chart SERVICES=all TAG=develop-<short hash>
+##>   make helm-deploy-from-local
+##> Install the last locally packaged archive:
+##>   make helm-deploy-from-local
+##> Install the develop candidate (version from origin/develop):
+##>   make helm-deploy-from-ghcr
+##> Install an exact published version without a branch lookup:
+##>   make helm-deploy-from-ghcr CHART_VERSION=5.1.7
 
 ##@ local-dev Deploying a local build (see README.md "DevEx")
 # build-helx-images SERVICES=<name...>: Build and tag one image per configured
@@ -1143,39 +1164,32 @@ push-helx-images: $(PYTHON_READY)
 		docker push "$$reference:$(TAG)"; \
 	done <<< "$$plan"
 
-# build-helx-chart: Package the umbrella chart. Set CHART_CHANNEL to build a
-# candidate; CHART_CHANNEL_COMMIT defaults to HEAD. Then warn about any image
-# left on a v<appVersion> that main has not built yet.
-# [SERVICES, TAG, IMAGE_REGISTRY, CHART_CHANNEL, CHART_CHANNEL_COMMIT,
-#  CHART_DIST, PYTHON, VENV]
+# build-helx-chart: Package this checkout without building or publishing images.
+# With no SERVICES, use the umbrella version and chart defaults. Otherwise
+# package <umbrella version>-local and pin the selected components' images to
+# TAG. SERVICES=all pins every image the umbrella depends on, the same set the
+# develop candidate pins, so an image in images.yaml that the umbrella does not
+# deploy is skipped rather than rejected.
+# [SERVICES, TAG, IMAGE_REGISTRY, CHART_DIST, PYTHON, VENV]
 build-helx-chart: $(PYTHON_READY)
 	$(call check-services)
-	@channel="$(CHART_CHANNEL)"; \
-	services="$(RESOLVED_SERVICES)"; \
-	image_tag=""; \
-	if test -n "$$services"; then image_tag="$(TAG)"; fi; \
-	if test -n "$$services" && test -z "$$channel"; then channel=local; fi; \
-	commit="$(CHART_CHANNEL_COMMIT)"; \
-	if test -n "$$channel" && test -z "$$commit"; then \
-		commit=$$(git rev-parse HEAD); \
+	@set -e; \
+	args=("$(UMBRELLA_CHART)"); \
+	services="$(strip $(RESOLVED_SERVICES))"; \
+	if test -n "$(strip $(SERVICES))"; then \
+		tag="$(if $(strip $(SERVICES)),$(TAG))"; \
+		if test -z "$$tag"; then \
+			echo 'TAG is empty: omit TAG for the local default, or specify the tag you built.'; exit 1; \
+		fi; \
+		if test -z "$$services"; then echo 'No image components resolved for SERVICES=all.'; exit 1; fi; \
+		echo "Pinning $(if $(filter all,$(SERVICES)),every image the umbrella depends on,$$services) to $$tag$(if $(IMAGE_REGISTRY), at $(IMAGE_REGISTRY)); every other image keeps its chart defaults"; \
+		args+=(--local-images "$$tag" "$(if $(filter all,$(SERVICES)),all,$$services)" $(if $(IMAGE_REGISTRY),"$(IMAGE_REGISTRY)")); \
+	elif test -n "$(IMAGE_REGISTRY)"; then \
+		echo 'IMAGE_REGISTRY only reaches the chart through an image pin, and'; \
+		echo 'nothing is pinned here. Add SERVICES="a b" for the services you'; \
+		echo 'pushed, or SERVICES=all if that was all of them.'; exit 1; \
 	fi; \
-	if test -n "$(IMAGE_REGISTRY)" && test -z "$$channel"; then \
-		echo "IMAGE_REGISTRY only reaches the chart through an image pin, and"; \
-		echo "nothing is pinned here. Add SERVICES=\"a b\" for the services you"; \
-		echo "pushed, SERVICES=all if that was all of them, or"; \
-		echo "CHART_CHANNEL=<name> to pin every image."; \
-		exit 1; \
-	fi; \
-	if test -n "$$services"; then \
-		echo "Pinning $$services to $(TAG)$(if $(IMAGE_REGISTRY), at $(IMAGE_REGISTRY)); every other image stays on its released tag"; \
-	fi; \
-	PYTHON="$(PYTHON)" CHART_CHANNEL="$$channel" CHART_CHANNEL_COMMIT="$$commit" \
-	CHART_CHANNEL_SERVICES="$$services" \
-	CHART_IMAGE_TAG="$$image_tag" \
-	CHART_IMAGE_REGISTRY="$(IMAGE_REGISTRY)" \
-	CHART_PACKAGE_DIR="$(CHART_DIST)" \
-		bash $(BUILD_CHART) "$(UMBRELLA_CHART)" || exit 1; \
-	if test -n "$$channel" && test -z "$$services"; then exit 0; fi; \
+	PYTHON="$(PYTHON)" CHART_PACKAGE_DIR="$(CHART_DIST)" bash $(BUILD_CHART) "$${args[@]}"; \
 	git fetch --quiet origin main 2>/dev/null || \
 		echo "warning: could not fetch origin main; what counts as released may be stale." >&2; \
 	$(PYTHON) $(CI_SCRIPT) unreleased-images --pinned "$$services" || \
@@ -1256,7 +1270,7 @@ define deploy-summary
 	echo "  release   $(RELEASE)"; \
 	echo "  context   $$context"; \
 	echo "  namespace $$namespace"; \
-	if test -n "$$values_shown$(VALUES)"; then \
+	if test -n "$${values_shown}$(VALUES)"; then \
 		values_first=yes; \
 		for entry in $$values_shown $(VALUES); do \
 			if test "$$values_first" = yes; then \
@@ -1341,7 +1355,7 @@ helm-deploy-from-local:
 	chart_args=("$$package"); \
 	$(call deploy-helm-upgrade)
 ##> Exporting TAG keeps all four agreeing; left unset it is recomputed from HEAD
-##> each command. Unset SERVICES to leave every image on its released tag.
+##> each command. Unset SERVICES to leave every image on its chart defaults.
 
 ##@ local-dev Deploying a published candidate
 # chart-registry-login: Log Helm in to the host of CHART_REGISTRY, ghcr.io by
@@ -1354,10 +1368,11 @@ chart-registry-login:
 	@helm registry login "$(CHART_REGISTRY_HOST)"
 
 # helm-deploy-from-ghcr: Install or upgrade RELEASE from the umbrella chart CI
-# published to GHCR: the current CHANNEL candidate, unless CHART_VERSION names
-# another version. Run make chart-registry-login first. Values files come from
-# LOCAL_VALUES_FILE, then VALUES. Always asks before deploying.
-# [CHART_VERSION, CHANNEL, CHART_REGISTRY, RELEASE, NAMESPACE, VALUES,
+# published to GHCR: the develop candidate inferred from origin/develop, unless
+# CHART_VERSION names an exact published version. Run make chart-registry-login
+# first. Values files come from LOCAL_VALUES_FILE, then VALUES. Always asks
+# before deploying.
+# [CHART_VERSION, CHART_REGISTRY, RELEASE, NAMESPACE, VALUES,
 #  LOCAL_VALUES_FILE, ASSUME_YES, HELM_FLAGS, PYTHON, VENV]
 helm-deploy-from-ghcr: $(PYTHON_READY)
 	@set -euo pipefail; \
@@ -1366,9 +1381,9 @@ helm-deploy-from-ghcr: $(PYTHON_READY)
 	version="$(CHART_VERSION)"; \
 	version_source=""; \
 	if test -z "$$version"; then \
-		ref="origin/$(CHANNEL)"; \
-		if ! git fetch --quiet origin "$(CHANNEL)" 2>/dev/null; then \
-			echo "WARNING: could not fetch origin $(CHANNEL), so $$ref may be"; \
+		ref=origin/develop; \
+		if ! git fetch --quiet origin develop 2>/dev/null; then \
+			echo "WARNING: could not fetch origin develop, so $$ref may be"; \
 			echo "         behind the candidate CI last published."; \
 			warnings=$$((warnings + 1)); \
 		fi; \
@@ -1376,12 +1391,12 @@ helm-deploy-from-ghcr: $(PYTHON_READY)
 		trap 'rm -rf "$$scratch"' EXIT; \
 		if ! git show "$$ref:$(UMBRELLA_CHART)/Chart.yaml" > "$$scratch/Chart.yaml" 2>/dev/null; then \
 			echo "Cannot read $(UMBRELLA_CHART)/Chart.yaml from $$ref, so the"; \
-			echo "current $(CHANNEL) candidate is unknown. Name a version instead:"; \
+			echo "current develop candidate is unknown. Name a version instead:"; \
 			echo '  make $@ CHART_VERSION=<version>'; \
 			exit 1; \
 		fi; \
-		version=$$($(PYTHON) $(CI_SCRIPT) candidate-version --channel "$(CHANNEL)" --chart-dir "$$scratch"); \
-		version_source=" (current $(CHANNEL) candidate, from $$ref)"; \
+		version=$$($(PYTHON) $(CI_SCRIPT) candidate-version --chart-dir "$$scratch"); \
+		version_source=" (current develop candidate, from $$ref)"; \
 	fi; \
 	$(call deploy-namespace); \
 	echo "Deploying $$chart"; \
@@ -1393,9 +1408,9 @@ helm-deploy-from-ghcr: $(PYTHON_READY)
 	$(call deploy-confirm,always); \
 	chart_args=("$$chart" --version "$$version"); \
 	$(call deploy-helm-upgrade)
-##> A candidate is republished under the same version on every push to its
-##> branch, so this deploys whatever CI published last. A run still in progress
-##> has not replaced it yet.
+##> While the umbrella version stays the same, each successful develop run
+##> replaces the candidate at that version. After a version bump, the expected
+##> candidate may not be published yet.
 
 ##@ local-dev Tearing down a release
 # uninstall-release RELEASE=<name>: Uninstall RELEASE, then delete the

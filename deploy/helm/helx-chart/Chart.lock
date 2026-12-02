@@ -27,4 +27,4 @@ dependencies:
   repository: oci://ghcr.io/helxplatform/helm-charts
   version: 2.2.6
 digest: sha256:5417363cf2db1562f531f5bec7710900c0348e46365af60e01f07a215ff14269
-generated: '2026-11-18T15:06:55.313878+00:00'
+generated: '2026-12-02T18:38:18.787522+00:00'

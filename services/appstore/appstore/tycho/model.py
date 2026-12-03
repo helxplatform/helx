@@ -14,6 +14,20 @@ from cryptography.hazmat.backends import default_backend as crypto_default_backe
 logger = logging.getLogger (__name__)
 
 
+def _json_env(name, kind):
+    """ Read a JSON env var used for app pod scheduling. Unset or empty means no constraint. """
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return kind()
+    try:
+        value = json.loads(raw)
+    except json.JSONDecodeError as e:
+        raise ValueError(f"{name} must be a JSON {kind.__name__}, got {raw!r}: {e}") from e
+    if not isinstance(value, kind):
+        raise ValueError(f"{name} must be a JSON {kind.__name__}, got a {type(value).__name__}: {raw!r}")
+    return value
+
+
 class Limits:
     """ Abstraction of resource limits on a container in a system. """
     def __init__(self,
@@ -48,8 +62,14 @@ class Volumes:
         self.pvcs = []
         self.empty_dirs = []
 
-    def volume(self, container_name, pvc_name, volume_name, path=None, subpath=None, empty_dir_name=None, needs_seed=False):
-        self.volumes.append({"container_name": container_name, "pvc_name": pvc_name, "volume_name": volume_name, "path": path, "subpath": subpath, "empty_dir_name": empty_dir_name, "needs_seed": needs_seed})
+    def volume(self, container_name, pvc_name, volume_name, path=None, subpath=None, empty_dir_name=None, needs_seed=False, kind="pvc"):
+        # kind records which scheme declared the volume ("pvc" or "emptyDir";
+        # emptyDirSeeded is an emptyDir). It can't be inferred from the other
+        # fields: pvc_name and empty_dir_name are both None on every reference
+        # to a shared name after the first, so a repeat PVC and a repeat
+        # emptyDir look the same without it. KubernetesCompute.check_volumes
+        # uses it to validate only PVC-backed volumes.
+        self.volumes.append({"container_name": container_name, "pvc_name": pvc_name, "volume_name": volume_name, "path": path, "subpath": subpath, "empty_dir_name": empty_dir_name, "needs_seed": needs_seed, "kind": kind})
 
     def process_volumes(self):
        for index, container in enumerate(self.containers):
@@ -73,7 +93,7 @@ class Volumes:
                    self.empty_dirs.append(volume_name)
                    path = parts[2] if len(parts) == 3 else None
                    subpath = "/".join(parts[1].split("/")[3:]) if len(parts) == 3 else None
-                   self.volume(container['name'], None, volume_name, path, subpath, empty_dir_name=empty_dir_name)
+                   self.volume(container['name'], None, volume_name, path, subpath, empty_dir_name=empty_dir_name, kind="emptyDir")
                elif parts[0] == "emptyDirSeeded":
                    # Same as emptyDir://, except the subPath target is a file
                    # that already exists in the container image (e.g.
@@ -94,7 +114,7 @@ class Volumes:
                    self.empty_dirs.append(volume_name)
                    path = parts[2] if len(parts) == 3 else None
                    subpath = "/".join(parts[1].split("/")[3:]) if len(parts) == 3 else None
-                   self.volume(container['name'], None, volume_name, path, subpath, empty_dir_name=empty_dir_name, needs_seed=True)
+                   self.volume(container['name'], None, volume_name, path, subpath, empty_dir_name=empty_dir_name, needs_seed=True, kind="emptyDir")
                else:
                    logger.debug(f"Volume definition should follow the pattern: pvc://<pvc_name>/<sub-path>:<container-path> or pvc://<sub-path>:<container-path> or emptyDir://<volume-name>/<sub-path>:<container-path> or emptyDirSeeded://<volume-name>/<sub-path>:<container-path>")
                    raise Exception(f"Wrong Volume definition in Container:{container['name']} and Volume:{volume}")
@@ -285,6 +305,9 @@ class System:
         self.init_nobody_uid = int(os.environ.get("TYCHO_APP_INIT_NOBODY_UID", "524288"))
         self.init_nobody_gid = int(os.environ.get("TYCHO_APP_INIT_NOBODY_GID", "524288"))
         self.gpu_resource_name = os.environ.get("TYCHO_APP_GPU_RESOURCE_NAME", "nvidia.com/gpu")
+        """Scheduling for every app pod, from the chart's tycho.appTolerations / tycho.appNodeSelector"""
+        self.app_tolerations = _json_env("TYCHO_APP_TOLERATIONS", list)
+        self.app_node_selector = _json_env("TYCHO_APP_NODE_SELECTOR", dict)
         """Proxy rewrite rule for ambassador service annotations"""
         self.proxy_rewrite = proxy_rewrite
         # """Flag for checking if an IRODS connection is enabled"""

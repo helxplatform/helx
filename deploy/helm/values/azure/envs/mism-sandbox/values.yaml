@@ -6,7 +6,7 @@ appstore:
   # djangoSettings: helx          # inherited from azure defaults (D7 option B)
   django:
     ALLOW_SAML_LOGIN: "false"                    # D3: Keycloak OIDC (realm mism), not SAML
-    ALLOW_DJANGO_LOGIN: "true"                   # break-glass admin login
+    ALLOW_DJANGO_LOGIN: "false"                  # no password form on the login page; break-glass admin login stays at /admin/login/
     # Keycloak login (realm mism, which forwards to CILogon).
     OIDC_DISPLAY_NAME: "MDSC Login"              # button label; the provider id stays keycloak. Never "CILogon"
     USERNAME_FROM_LDAP: "true"                   # username = uid of the LDAP entry whose mail is the login email
@@ -20,9 +20,20 @@ appstore:
     bindPasswordSecret:
       name: openldap-credentials                         # helx-ldap's Secret (key LDAP_APPSTORE_PASSWORD)
     provision:
-      emailDomains: [duke.edu]                           # LDAP account created at first login
+      # LDAP account created at first login. Exact match, so UNC subdomains are
+      # listed one by one. Never add an auto-onboarded person to the MISM Grouper
+      # group: ldap-sync would create a second entry with the same mail.
+      emailDomains: [duke.edu, uchc.edu, unc.edu, email.unc.edu, med.unc.edu, live.unc.edu, ad.unc.edu]
   tycho:
     externalAppRegistryBranch: helx-mism-sandbox-azure   # D4
+    # Apps opt in to the autoscaled app pool, which carries the taint
+    # workload=apps:NoSchedule once the corepool split is done; steady services
+    # stay off it. Harmless before then. Names the pool: if apppool110 is
+    # replaced, change this in the same step or new apps stay Pending.
+    appTolerations:
+    - {key: workload, operator: Equal, value: apps, effect: NoSchedule}
+    appNodeSelector:
+      kubernetes.azure.com/agentpool: apppool110
   userStorage:
     storageClass: azurefile-csi-nfs-pe           # NFS + private endpoint (R3, ACISITSM-3499)
   postgresql:
@@ -47,13 +58,23 @@ appstore-prepuller:
   appRegistry:
     branch: helx-mism-sandbox-azure              # D4
     brand: helx                                  # must equal the appstore brand (D7 option B)
+  daemonset:
+    # Pre-pull only where apps run: the app pool, which is tainted
+    # workload=apps:NoSchedule once the corepool split is done. Replaces the
+    # Azure default kubernetes.azure.com/mode: user, which would also match corepool.
+    tolerations:
+    - {key: workload, operator: Equal, value: apps, effect: NoSchedule}
+    nodeSelector:
+      kubernetes.azure.com/agentpool: apppool110
 
 ldap-sync:
   searchBootstrap:
-    # Set explicitly (D5): MISM syncs the AI Sandbox groups. The azure defaults
-    # filter is unc:app:renci:internal:*. id (get-groups) and baseDN
+    # Set explicitly (D5): MISM syncs only its own Grouper group, synced as local
+    # cn=helx-users (the stem is dropped); other UNC users are auto-onboarded
+    # (appstore.ldap.provision.emailDomains). The azure defaults filter is
+    # unc:app:renci:internal:*. id (get-groups) and baseDN
     # (ou=groups,dc=unc,dc=edu) are inherited from the azure defaults.
-    filter: '(&(objectClass=uncgroup)(cn=unc:app:renci:ai-sandbox:*))'
+    filter: '(&(objectClass=uncgroup)(cn=unc:app:renci:mism-sandbox:helx-users))'
   # config.source (ldaps://ldap.unc.edu/, bind cn=unc:app:renci:helx:ns) is
   # inherited unchanged from the azure defaults.
 

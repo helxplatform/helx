@@ -22,19 +22,32 @@ metadata:
     tycho-app-id: {{ system.app_id }}
   annotations:
     helx.renci.org/identity-exempt-containers: userless-volume-tasks
+    cluster-autoscaler.kubernetes.io/safe-to-evict: "false"
 spec:
   enableServiceLinks: false
 {% if system.serviceaccount %}
   serviceAccountName: {{system.serviceaccount}}
 {% endif %}
+{% if system.app_node_selector %}
+  nodeSelector: {{ system.app_node_selector | tojson }}
+{% endif %}
 {% for container in system.containers %}
+  {% set gpu_toleration = namespace(on=false) %}
   {% if container.limits or container.requests %}
-  {% if container.limits.gpus != None and loop.first %}
+  {% if container.limits.gpus != None %}
+  {% set gpu_toleration.on = true %}
+  {% endif %}
+  {% endif %}
+  {% if loop.first and (gpu_toleration.on or system.app_tolerations) %}
   tolerations:
+  {% if gpu_toleration.on %}
   - key: "{{ system.gpu_resource_name }}"
     operator: "Exists"
     effect: "NoSchedule"
   {% endif %}
+  {% for toleration in system.app_tolerations %}
+  - {{ toleration | tojson }}
+  {% endfor %}
   {% endif %}
   {% if system.security_context["run_as_user"] or system.security_context.run_as_group or system.security_context.fs_group %}
   securityContext:
@@ -64,8 +77,10 @@ spec:
   - name: seed-volumes
     image: {{ container.image }}
     imagePullPolicy: IfNotPresent
+    # UNCDSR-182: writes only to its /tycho-seed mounts.
     securityContext:
       allowPrivilegeEscalation: false
+      readOnlyRootFilesystem: true
     resources:
       requests:
         memory: {{ system.init_memory }}
@@ -95,8 +110,10 @@ spec:
   - name: volume-tasks
     image: {{ system.init_image_repository }}:{{ system.init_image_tag }}
     imagePullPolicy: IfNotPresent
+    # UNCDSR-182: writes only to the app's home/shared mounts.
     securityContext:
       allowPrivilegeEscalation: false
+      readOnlyRootFilesystem: true
       {% if system.init_security_context.run_as_user %}
       runAsUser: {{ system.init_security_context.run_as_user }}
       {% endif %}
@@ -151,8 +168,11 @@ spec:
   - name: userless-volume-tasks
     image: {{ system.init_image_repository }}:{{ system.init_image_tag }}
     imagePullPolicy: IfNotPresent
+    # UNCDSR-182: writes only to the app's mounted volumes (symlinks, Trash
+    # dirs); overlay mounts, i.e. the root filesystem, are skipped.
     securityContext:
       allowPrivilegeEscalation: false
+      readOnlyRootFilesystem: true
       runAsUser: {{ system.init_nobody_uid }}
       runAsGroup: {{ system.init_nobody_gid }}
     # Fixed resources

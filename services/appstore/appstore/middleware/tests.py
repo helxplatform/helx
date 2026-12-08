@@ -260,3 +260,53 @@ class LdapTimeoutTests(SimpleTestCase):
         # Three attempts, each ending on the receive timeout.
         self.assertGreaterEqual(elapsed, 2.5)
         self.assertLess(elapsed, 10)
+
+
+@patch("middleware.session_idle_timeout.SESSION_IDLE_TIMEOUT", 7200)
+@patch("middleware.session_idle_timeout.SESSION_ABSOLUTE_TIMEOUT", 172800)
+class SessionIdleTimeoutTests(TestCase):
+    """ Test the idle and absolute session limits. """
+
+    NOW = 1_800_000_000
+
+    def setUp(self):
+        from django.contrib.messages.storage.fallback import FallbackStorage
+        from django.test import RequestFactory
+        from middleware.session_idle_timeout import SessionIdleTimeout
+
+        self.middleware = SessionIdleTimeout(get_response=Mock())
+        self.user = User.objects.create(username="steve")
+        self.client.force_login(self.user)
+        self.request = RequestFactory().get("/api/v1/instances/")
+        self.request.user = self.user
+        self.request.session = self.client.session
+        self.request._messages = FallbackStorage(self.request)
+
+    def _process(self, **session):
+        self.request.session.update(session)
+        with patch("middleware.session_idle_timeout.time.time", return_value=self.NOW):
+            self.middleware.process_view(self.request, Mock())
+        return self.request.user.is_authenticated
+
+    def test_active_session_within_both_limits_is_kept(self):
+        self.assertTrue(self._process(session_started=self.NOW - 172800,
+                                      last_activity=self.NOW - 60))
+        self.assertEqual(self.request.session["last_activity"], self.NOW)
+
+    def test_active_session_past_absolute_limit_is_ended(self):
+        self.assertFalse(self._process(session_started=self.NOW - 172801,
+                                       last_activity=self.NOW - 60))
+        self.assertNotIn("session_started", self.request.session)
+
+    def test_idle_session_is_ended(self):
+        self.assertFalse(self._process(session_started=self.NOW - 60,
+                                       last_activity=self.NOW - 7201))
+
+    def test_session_without_start_is_stamped_not_ended(self):
+        self.assertTrue(self._process(last_activity=self.NOW - 60))
+        self.assertEqual(self.request.session["session_started"], self.NOW)
+
+    def test_zero_absolute_limit_sets_none(self):
+        with patch("middleware.session_idle_timeout.SESSION_ABSOLUTE_TIMEOUT", 0):
+            self.assertTrue(self._process(session_started=self.NOW - 10 * 172800,
+                                          last_activity=self.NOW - 60))

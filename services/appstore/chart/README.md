@@ -38,6 +38,7 @@ Additionally there is a workflow that allows bumping the chart version, if this 
 | django.IMAGE_DOWNLOAD_URL | string | `""` | Specify URL to use for the "Image Download" link on the top part of website. |
 | django.OIDC_DISPLAY_NAME | string | `""` | Label for the OIDC login button. Empty uses OIDC_NAME, which stays the provider id in the login and callback URLs. |
 | django.PRODUCT_LINKS | list | `[]` |  |
+| django.SESSION_ABSOLUTE_TIMEOUT | string | `"0"` | seconds after sign-in at which a user's web session ends, however active it has been. "0" sets no limit. |
 | django.SESSION_IDLE_TIMEOUT | string | `"2592000"` | idle timeout for user web session |
 | django.SOCIALACCOUNT_EMAIL_AUTHENTICATION | string | `"false"` | Log a social login into the existing user with the same verified email (allauth SOCIALACCOUNT_EMAIL_AUTHENTICATION), so admins can pre-create users with a chosen username. ("true" \| "false") |
 | django.USERNAME_FROM_LDAP | string | `"false"` | Take a social login's username from LDAP: the uid of the entry whose mail is the login's verified email. Logins without one are refused, unless ldap.provision.emailDomains creates it. Needs ldap.enabled; SAML logins are unaffected. ("true" \| "false") |

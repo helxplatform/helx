@@ -301,6 +301,9 @@ django:
   IMAGE_DOWNLOAD_URL: ""
   # -- idle timeout for user web session
   SESSION_IDLE_TIMEOUT: "2592000" # 30 days
+  # -- seconds after sign-in at which a user's web session ends, however active
+  # it has been. "0" sets no limit.
+  SESSION_ABSOLUTE_TIMEOUT: "0"
 
   # -- should be 'live' unless you are doing some kind of development
   DEV_PHASE: "live"

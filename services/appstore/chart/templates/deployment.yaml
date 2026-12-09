@@ -98,6 +98,11 @@ spec:
             configMapKeyRef:
               key: DJANGO_SESSION_IDLE_TIMEOUT
               name: {{ include "appstore.fullname" . }}-env
+        - name: DJANGO_SESSION_ABSOLUTE_TIMEOUT
+          valueFrom:
+            configMapKeyRef:
+              key: DJANGO_SESSION_ABSOLUTE_TIMEOUT
+              name: {{ include "appstore.fullname" . }}-env
         - name: DJANGO_COOKIE_SECURE
           valueFrom:
             configMapKeyRef:

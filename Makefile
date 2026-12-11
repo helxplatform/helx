@@ -912,6 +912,10 @@ $(VENV_STAMP): $(CI_REQUIREMENTS)
 	"$$real" -m venv --clear "$(VENV)"
 	@"$(VENV_PYTHON)" -m pip install --quiet --upgrade pip
 	@"$(VENV_PYTHON)" -m pip install --quiet --requirement "$(CI_REQUIREMENTS)"
+	@# Checkouts from before the 3.12 pin look for this older stamp. Finding it,
+	@# they use this venv as it is instead of rebuilding it on top with their own
+	@# python3, which leaves a venv built on uv's Python unable to start.
+	@touch "$(VENV)/.ci-requirements"
 	@touch "$@"
 
 ##@ ci Developer checks (see README.md "DevEx")

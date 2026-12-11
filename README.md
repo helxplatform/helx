@@ -44,6 +44,28 @@ when `.github/requirements-ci.txt` changes (or if you previously had a different
 Python version than 3.12 being used in the venv; `make setup` will rebuild it to
 use 3.12 now).
 
+| DOCS: Possibly worth a short note on switching to older branches. The Makefile
+marks a finished venv with an empty file, .venv/.ci-requirements-3.12. Branches
+and tags from before the 3.12 pin use an older Makefile that looks for
+.venv/.ci-requirements instead, and when it is missing they rebuild the venv on
+top of the existing one with plain python3, without clearing it first. If
+python3 is not 3.12 and the venv was built on uv's Python (uv python install
+3.12), the result cannot start: every make target fails with "No module named
+'encodings'". A venv built on Homebrew's Python survives it. To prevent this,
+the Makefile now also creates .venv/.ci-requirements whenever it builds the
+venv, so an older checkout finds its marker and uses the 3.12 venv as it is.
+Gotchas: a venv built before this change has no such file, so run
+touch .venv/.ci-requirements once (or delete .venv and run make setup). It
+does not help when the older branch has a different .github/requirements-ci.txt,
+because checking it out gives that file a new timestamp and the old Makefile
+rebuilds anyway; the file is the same on every branch today. Fix for a venv
+that already broke: rm -rf .venv, then on the older branch run make
+BOOTSTRAP_PYTHON=/path/to/a/real/python3.12 ci-pip-install, giving the
+interpreter's real path (for uv, under
+~/.local/share/uv/python/cpython-3.12-*/bin/python3.12), not the
+~/.local/bin/python3.12 link, which the older Makefile cannot use. The extra
+marker can go once nobody works on branches from before the pin. |
+
 Other Python targets also provision `.venv` automatically the first time, so you
 can also skip the explicit step and just run what you need. Just know that you
 must have Python 3.12 available for this to work. Here are the two main options

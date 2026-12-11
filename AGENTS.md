@@ -59,6 +59,18 @@ they apply either way.
 
 - Keep workflows thin: shared logic belongs in `.github/actions/` and
   `.github/scripts/ci.py`. [`.github/CI.md`](.github/CI.md) documents both.
+- Logic that only local development uses (the build-helx-images,
+  load-helx-images, push-helx-images, build-helx-chart, helm-deploy-from-local
+  and helm-deploy-from-ghcr targets, currently) belongs in
+  `.github/scripts/local.py`, not in `ci.py` and not as shell in the root
+  Makefile. `ci.py` keeps what the workflows run, what
+  `.github/scripts/helm-build-chart.sh` runs since CI and Make share that
+  script, and sync-lock, which writes Chart.lock in the format validate-config
+  checks. The Makefile still runs docker, kind, minikube, k3d, helm and kubectl
+  itself, looks up the kubectl context, and asks the y/N deploy question;
+  `local.py` decides everything else. Unit tests for it go in
+  `.github/scripts/test_local.py`.
+
 - Touching anything in `REBUILD_ALL_IMAGE_PATHS` in `ci.py` (`build-service`,
   `images.yaml`, `ci.py`, `ci.yml`) builds every image. That is intentional,
   not a bug.

@@ -47,15 +47,22 @@ VENDORED_CHARTS                 ?= ambassador pod-reaper resty
 # externally managed (PEP 668) and refuses to install, so a venv is not just
 # tidiness. Set PYTHON=... to use your own interpreter and skip provisioning.
 VENV                            ?= .venv
-BOOTSTRAP_PYTHON                ?= python3
+# CI runs .github/scripts on this Python, so the venv uses the same one.
+VENV_PYTHON_VERSION             := 3.12
+BOOTSTRAP_PYTHON                ?= python$(VENV_PYTHON_VERSION)
 VENV_PYTHON                     := $(VENV)/bin/python
 PYTHON                          ?= $(VENV_PYTHON)
 CI_REQUIREMENTS                 := .github/requirements-ci.txt
-VENV_STAMP                      := $(VENV)/.ci-requirements
+# The version is in the stamp's name, so a venv from before the pin (or from
+# another version) has no stamp and gets rebuilt.
+VENV_STAMP                      := $(VENV)/.ci-requirements-$(VENV_PYTHON_VERSION)
 # Auto-provision only when the default venv interpreter is in use.
 PYTHON_READY                    := $(if $(filter $(VENV_PYTHON),$(PYTHON)),$(VENV_STAMP),)
 
 CI_SCRIPT                       ?= .github/scripts/ci.py
+# Works out what the local build and deploy targets run; Make then runs it.
+# Kept out of ci.py, which serves GitHub CI.
+LOCAL_SCRIPT                    ?= .github/scripts/local.py
 BUILD_CHART                     ?= .github/scripts/helm-build-chart.sh
 UMBRELLA_CHART                  ?= deploy/helm/helx-chart
 COMMON_CHART                    ?= deploy/helm/helx-common/chart
@@ -84,12 +91,6 @@ endif
 # SERVICES=all stands in for every service that builds an image, so the whole
 # list does not have to be typed out; it cannot be mixed with service names.
 SERVICES                        ?=
-# Every component in .github/ci/images.yaml, sorted. Deliberately recursive:
-# it shells out only when SERVICES=all asks it to, and only while a recipe is
-# being expanded, by which point $(PYTHON_READY) has built the venv.
-ALL_IMAGE_SERVICES               = $(shell $(PYTHON) $(CI_SCRIPT) image-plan | cut -f1 | sort -u)
-# The list every target below acts on: SERVICES, with all expanded.
-RESOLVED_SERVICES                = $(if $(filter all,$(SERVICES)),$(ALL_IMAGE_SERVICES),$(SERVICES))
 TAG                             ?= test-$(shell git rev-parse --short=7 HEAD 2>/dev/null)
 # Registry the local image targets build, push, and pin against. Empty means
 # the registry in .github/ci/images.yaml, which is Harbor. Set it to a base URL
@@ -103,10 +104,9 @@ TAG                             ?= test-$(shell git rev-parse --short=7 HEAD 2>/
 # scheme. Use the same value for build, push, and build-helx-chart, or the
 # packaged chart will point somewhere the images were never pushed.
 IMAGE_REGISTRY                  ?=
-# Passed to every ci.py image-plan call, so one registry override reaches the
-# build, load, and push targets identically.
-IMAGE_PLAN_FLAGS                 = --services "$(RESOLVED_SERVICES)" \
-                                   $(if $(IMAGE_REGISTRY),--registry "$(IMAGE_REGISTRY)")
+# Passed to every local.py image-plan call, so one registry override reaches
+# the build, load, and push targets identically. local.py expands all.
+IMAGE_PLAN_FLAGS                 = --services="$(SERVICES)" --registry="$(IMAGE_REGISTRY)"
 # Architecture the local image targets build for. CI builds linux/amd64 only
 # (.github/actions/build-service pins `platforms: linux/amd64`), so that is the
 # default here too: without it, `docker build` on an Apple Silicon Mac produces
@@ -129,8 +129,8 @@ RELEASE                         ?= helx
 NAMESPACE                       ?=
 # Where helm-deploy-from-ghcr pulls the umbrella chart from, and which version.
 # With no CHART_VERSION, predict the develop candidate from origin/develop,
-# not from this checkout or a registry query. Fetch first; if that fails, warn
-# and try the cached ref. An exact published version skips Git lookup entirely.
+# not from this checkout or a registry query. Fetch first; if that fails, fail the
+# deploy. An exact published version skips Git lookup entirely.
 CHART_REGISTRY                  ?= oci://ghcr.io/helxplatform/helm-charts
 CHART_VERSION                   ?=
 # The host alone -- ghcr.io for the default -- since Helm logs in to a host,
@@ -297,8 +297,13 @@ help-all-vars:
 	@echo '  PYTHON=<path>            Interpreter to use.'
 	@echo '                           Default: $(VENV_PYTHON); skips venv setup.'
 	@echo '  VENV=<dir>               Virtualenv location. Default: .venv.'
-	@echo '  BOOTSTRAP_PYTHON=<path>  Python used to create the virtualenv.'
-	@echo '                           Default: python3.'
+	@echo '  BOOTSTRAP_PYTHON=<path>  Python used to create the virtualenv. Must be some'
+	@echo '                           subversion of Python 3.12.'
+	@echo '                           Default: python3.12.'
+	@echo '  VENV_PYTHON_VERSION      Python version to use for the virtualenv. You can'
+	@echo '                           temporarily set this to a different version to use'
+	@echo '                           a different Python version for the virtualenv.'
+	@echo '                           Default: 3.12.'
 	@echo '  SERVICE=<name>           Required by per-service targets (make help-build).'
 	@echo '  SERVICES="a b"           Components whose managed images get pinned.'
 	@echo '  SERVICES=all             Every service that builds an image.'
@@ -888,38 +893,26 @@ define require-service
 	fi
 endef
 
-# The virtualenv is provisioned from the requirements file and re-provisioned
-# only when that file changes, so depending on the stamp costs a stat.
+# The virtualenv is provisioned from the requirements file and rebuilt from
+# scratch only when that file or VENV_PYTHON_VERSION changes, so depending on
+# the stamp costs a stat.
 $(VENV_STAMP): $(CI_REQUIREMENTS)
-	@echo "Provisioning $(VENV) from $(CI_REQUIREMENTS)"
-	@$(BOOTSTRAP_PYTHON) -m venv "$(VENV)"
+	@found=$$($(BOOTSTRAP_PYTHON) -c 'import sys; print("%d.%d" % sys.version_info[:2])' 2>/dev/null); \
+	if [ "$$found" != "$(VENV_PYTHON_VERSION)" ]; then \
+		if [ -n "$$found" ]; then what="is Python $$found"; else what="was not found"; fi; \
+		echo "$(VENV) must use Python $(VENV_PYTHON_VERSION), as CI does, but $(BOOTSTRAP_PYTHON) $$what." >&2; \
+		echo "  Install it:       brew install python@$(VENV_PYTHON_VERSION)  (or: uv python install $(VENV_PYTHON_VERSION))" >&2; \
+		echo "  Or point at one:  make BOOTSTRAP_PYTHON=/path/to/python$(VENV_PYTHON_VERSION) $(MAKECMDGOALS)" >&2; \
+		exit 1; \
+	fi
+	@echo "Provisioning $(VENV) with Python $(VENV_PYTHON_VERSION) from $(CI_REQUIREMENTS)"
+	@# Start from the interpreter's own install folder: a venv made through a link
+	@# elsewhere (uv puts one in ~/.local/bin) cannot find the standard library.
+	@real=$$($(BOOTSTRAP_PYTHON) -c 'import os, sys; p = os.path.join(sys.base_prefix, "bin", "python%d.%d" % sys.version_info[:2]); print(p if os.access(p, os.X_OK) else sys.executable)'); \
+	"$$real" -m venv --clear "$(VENV)"
 	@"$(VENV_PYTHON)" -m pip install --quiet --upgrade pip
 	@"$(VENV_PYTHON)" -m pip install --quiet --requirement "$(CI_REQUIREMENTS)"
 	@touch "$@"
-
-# check-services: 'all' is the whole list, so mixing it with service names means
-# one of the two was not meant. Every target that reads SERVICES runs this,
-# including the ones where SERVICES is optional.
-define check-services
-	@if test -n '$(filter all,$(SERVICES))' && test '$(words $(SERVICES))' -ne 1; then \
-		echo 'SERVICES=all already covers every service; remove the other names.'; \
-		exit 1; \
-	fi
-endef
-
-# require-services: the local image targets act on an explicit list, so that a
-# bare invocation cannot accidentally build every image in the repository.
-# SERVICES=all is that list, spelled once, for when you did rebuild everything.
-define require-services
-	$(call check-services)
-	@if test -z "$(SERVICES)"; then \
-		echo 'SERVICES is required, for example: make $@ SERVICES="user-mutator ui"'; \
-		echo 'Use SERVICES=all for every service listed below.'; \
-		echo "Services that produce images:"; \
-		$(PYTHON) $(CI_SCRIPT) image-plan | cut -f1 | sort -u | sed 's/^/  /'; \
-		exit 1; \
-	fi
-endef
 
 ##@ ci Developer checks (see README.md "DevEx")
 # ci-pip-install: Create the virtualenv and install the CI requirements into it.
@@ -1103,9 +1096,8 @@ docker-build:
 # variant of each named service, using the same context and Dockerfile CI uses.
 # [TAG, IMAGE_REGISTRY, IMAGE_PLATFORM, PYTHON, VENV]
 build-helx-images: $(PYTHON_READY)
-	$(call require-services)
 	@set -euo pipefail; \
-	plan=$$($(PYTHON) $(CI_SCRIPT) image-plan $(IMAGE_PLAN_FLAGS)); \
+	plan=$$($(PYTHON) $(LOCAL_SCRIPT) image-plan --target=$@ $(IMAGE_PLAN_FLAGS)); \
 	while IFS=$$'\t' read -r component name reference context dockerfile; do \
 		echo "Building $$reference:$(TAG) for $(IMAGE_PLATFORM)"; \
 		docker build --platform "$(IMAGE_PLATFORM)" -f "$$dockerfile" -t "$$reference:$(TAG)" "$$context"; \
@@ -1116,8 +1108,8 @@ build-helx-images: $(PYTHON_READY)
 # local cluster, so nothing has to reach a registry.
 # [TAG, IMAGE_REGISTRY, CLUSTER_TOOL, CLUSTER_NAME, PYTHON, VENV]
 load-helx-images: $(PYTHON_READY)
-	$(call require-services)
 	@set -euo pipefail; \
+	plan=$$($(PYTHON) $(LOCAL_SCRIPT) image-plan --target=$@ $(IMAGE_PLAN_FLAGS)); \
 	tool="$(CLUSTER_TOOL)"; \
 	if test "$$tool" = auto; then \
 		for candidate in kind minikube k3d; do \
@@ -1129,7 +1121,6 @@ load-helx-images: $(PYTHON_READY)
 		echo "or use 'make push-helx-images' to push to a registry instead."; \
 		exit 1; \
 	fi; \
-	plan=$$($(PYTHON) $(CI_SCRIPT) image-plan $(IMAGE_PLAN_FLAGS)); \
 	while IFS=$$'\t' read -r component name reference context dockerfile; do \
 		if ! docker image inspect "$$reference:$(TAG)" >/dev/null 2>&1; then \
 			echo "$$reference:$(TAG) has not been built."; \
@@ -1151,9 +1142,8 @@ load-helx-images: $(PYTHON_READY)
 # containers.renci.org first, or set IMAGE_REGISTRY to push elsewhere.
 # [TAG, IMAGE_REGISTRY, PYTHON, VENV]
 push-helx-images: $(PYTHON_READY)
-	$(call require-services)
 	@set -euo pipefail; \
-	plan=$$($(PYTHON) $(CI_SCRIPT) image-plan $(IMAGE_PLAN_FLAGS)); \
+	plan=$$($(PYTHON) $(LOCAL_SCRIPT) image-plan --target=$@ $(IMAGE_PLAN_FLAGS)); \
 	while IFS=$$'\t' read -r component name reference context dockerfile; do \
 		if ! docker image inspect "$$reference:$(TAG)" >/dev/null 2>&1; then \
 			echo "$$reference:$(TAG) has not been built."; \
@@ -1172,117 +1162,33 @@ push-helx-images: $(PYTHON_READY)
 # deploy is skipped rather than rejected.
 # [SERVICES, TAG, IMAGE_REGISTRY, CHART_DIST, PYTHON, VENV]
 build-helx-chart: $(PYTHON_READY)
-	$(call check-services)
-	@set -e; \
-	args=("$(UMBRELLA_CHART)"); \
-	services="$(strip $(RESOLVED_SERVICES))"; \
-	if test -n "$(strip $(SERVICES))"; then \
-		tag="$(if $(strip $(SERVICES)),$(TAG))"; \
-		if test -z "$$tag"; then \
-			echo 'TAG is empty: omit TAG for the local default, or specify the tag you built.'; exit 1; \
-		fi; \
-		if test -z "$$services"; then echo 'No image components resolved for SERVICES=all.'; exit 1; fi; \
-		echo "Pinning $(if $(filter all,$(SERVICES)),every image the umbrella depends on,$$services) to $$tag$(if $(IMAGE_REGISTRY), at $(IMAGE_REGISTRY)); every other image keeps its chart defaults"; \
-		args+=(--local-images "$$tag" "$(if $(filter all,$(SERVICES)),all,$$services)" $(if $(IMAGE_REGISTRY),"$(IMAGE_REGISTRY)")); \
-	elif test -n "$(IMAGE_REGISTRY)"; then \
-		echo 'IMAGE_REGISTRY only reaches the chart through an image pin, and'; \
-		echo 'nothing is pinned here. Add SERVICES="a b" for the services you'; \
-		echo 'pushed, or SERVICES=all if that was all of them.'; exit 1; \
-	fi; \
-	PYTHON="$(PYTHON)" CHART_PACKAGE_DIR="$(CHART_DIST)" bash $(BUILD_CHART) "$${args[@]}"; \
-	git fetch --quiet origin main 2>/dev/null || \
-		echo "warning: could not fetch origin main; what counts as released may be stale." >&2; \
-	$(PYTHON) $(CI_SCRIPT) unreleased-images --pinned "$$services" || \
+	@set -euo pipefail; \
+	plan=$$($(PYTHON) $(LOCAL_SCRIPT) chart-plan --chart-dir="$(UMBRELLA_CHART)" \
+		--services="$(SERVICES)" $(if $(strip $(SERVICES)),--tag="$(TAG)") \
+		--registry="$(IMAGE_REGISTRY)"); \
+	eval "$$plan"; \
+	PYTHON="$(PYTHON)" CHART_PACKAGE_DIR="$(CHART_DIST)" bash $(BUILD_CHART) "$${builder_args[@]}"; \
+	$(PYTHON) $(LOCAL_SCRIPT) unreleased-images --pinned="$(SERVICES)" || \
 		echo "warning: could not check for unreleased images; the chart was still built." >&2
 	@echo 'Next: make helm-deploy-from-local RELEASE=<name> NAMESPACE=<ns> VALUES="a.yaml b.yaml"'
 
-# The helm-deploy-* targets differ only in where the chart comes from. Each
-# define below is one piece of a single shell script that hands shell variables
-# to the next -- values_args, values_shown, warnings, context, namespace, and
-# chart_args -- so they are spliced into one recipe line, in the order the
-# targets use them, and never run on their own.
-
-# deploy-values-files: collect the files LOCAL_VALUES_FILE lists into
-# values_args, warning about anything missing and counting it in warnings.
-define deploy-values-files
-	list="$(LOCAL_VALUES_FILE)"; \
-	warnings=0; \
-	values_shown=""; \
-	values_args=(); \
-	if test -f "$$list"; then \
-		line_number=0; \
-		entries=0; \
-		while read -r entry || test -n "$$entry"; do \
-			line_number=$$((line_number + 1)); \
-			case "$$entry" in ''|'#'*) continue ;; esac; \
-			entries=$$((entries + 1)); \
-			case "$$entry" in \
-				'~') entry="$$HOME" ;; \
-				'~/'*) entry="$$HOME/$${entry#'~/'}" ;; \
-			esac; \
-			if test ! -f "$$entry"; then \
-				echo "WARNING: $$list line $$line_number names $$entry, which does not exist."; \
-				echo "         That file's values will not reach this release."; \
-				warnings=$$((warnings + 1)); \
-				continue; \
-			fi; \
-			values_args+=(--values "$$entry"); \
-			values_shown="$$values_shown $$entry"; \
-		done < "$$list"; \
-		if test "$$entries" -eq 0; then \
-			echo "WARNING: $$list names no values files."; \
-			echo "         Add one values-file path per line, each relative to the"; \
-			echo "         repository root; blank lines and # comments are ignored."; \
-			warnings=$$((warnings + 1)); \
-		fi; \
-	else \
-		echo "WARNING: no local values file at $$list."; \
-		echo "         Create it there, with one values-file path per line,"; \
-		echo "         each relative to the repository root, for example:"; \
-		echo "           deploy/local-dev/my-cluster-values.yaml"; \
-		echo "           deploy/local-dev/my-secret-values.yaml"; \
-		echo "         It is gitignored, so it stays out of the repository."; \
-		warnings=$$((warnings + 1)); \
-	fi
-endef
-
-# deploy-namespace: the current kubectl context, and the namespace to deploy
-# into -- NAMESPACE, or else the one that context selects.
-define deploy-namespace
-	context=$$(kubectl config current-context 2>/dev/null || echo '<none>'); \
-	namespace="$(NAMESPACE)"; \
-	if test -z "$$namespace"; then \
-		namespace=$$(kubectl config view --minify --output jsonpath='{..namespace}' 2>/dev/null); \
-		if test -z "$$namespace"; then \
-			echo "No namespace to deploy into: NAMESPACE is unset and context"; \
-			echo "$$context selects none. Deploying into 'default' is not assumed."; \
-			echo 'Name one for this command:'; \
-			echo '  make $@ NAMESPACE=<ns>'; \
-			echo 'or set one on the context, for every command that follows:'; \
-			echo '  kubectl config set-context --current --namespace=<ns>'; \
-			exit 1; \
-		fi; \
-	fi
-endef
-
-# deploy-summary: the lines every deploy prints under its own heading.
-define deploy-summary
-	echo "  release   $(RELEASE)"; \
-	echo "  context   $$context"; \
-	echo "  namespace $$namespace"; \
-	if test -n "$${values_shown}$(VALUES)"; then \
-		values_first=yes; \
-		for entry in $$values_shown $(VALUES); do \
-			if test "$$values_first" = yes; then \
-				echo "  values    $$entry"; \
-				values_first=no; \
-			else \
-				echo "            $$entry"; \
-			fi; \
-		done; \
-	else \
-		echo "  values    (none)"; \
-	fi
+# The helm-deploy-* targets differ only in where the chart comes from.
+# deploy-plan looks up the kubectl context, and the namespace it selects when
+# NAMESPACE is empty, then has local.py check the rest, print any warnings
+# and the summary, and leave the shell variables warnings and helm_args for the
+# recipe. $(1) is local or ghcr; $(2) says where that chart comes from.
+define deploy-plan
+	context=$$(kubectl config current-context 2>/dev/null || true); \
+	context_namespace=''; \
+	if test -z "$(NAMESPACE)"; then \
+		context_namespace=$$(kubectl config view --minify --output jsonpath='{..namespace}' \
+			2>/dev/null || true); \
+	fi; \
+	plan=$$($(PYTHON) $(LOCAL_SCRIPT) deploy-plan $(1) $(2) --target=$@ \
+		--release="$(RELEASE)" --namespace="$(NAMESPACE)" --context="$$context" \
+		--context-namespace="$$context_namespace" \
+		--local-values-file="$(LOCAL_VALUES_FILE)" --values="$(VALUES)" -- $(HELM_FLAGS)); \
+	eval "$$plan"
 endef
 
 # deploy-confirm: ask on the terminal before deploying -- every time when called
@@ -1316,44 +1222,17 @@ define deploy-confirm
 	fi
 endef
 
-# deploy-helm-upgrade: install or upgrade RELEASE from chart_args -- the chart,
-# plus anything that picks its version -- then every values file, then
-# HELM_FLAGS.
-define deploy-helm-upgrade
-	helm upgrade --install "$(RELEASE)" "$${chart_args[@]}" \
-		--namespace "$$namespace" \
-		$${values_args[@]+"$${values_args[@]}"} \
-		$(foreach values_file,$(VALUES),--values "$(values_file)") \
-		$(HELM_FLAGS)
-endef
-
 # helm-deploy-from-local: Install or upgrade RELEASE from the archive
 # build-helx-chart packaged, found through the pointer that build leaves
 # behind. Values files come from LOCAL_VALUES_FILE, then VALUES. Asks first
 # only when something looks wrong.
 # [RELEASE, NAMESPACE, VALUES, LOCAL_VALUES_FILE, ASSUME_YES, HELM_FLAGS,
-#  CHART_DIST]
-helm-deploy-from-local:
+#  CHART_DIST, PYTHON, VENV]
+helm-deploy-from-local: $(PYTHON_READY)
 	@set -euo pipefail; \
-	pointer="$(UMBRELLA_PACKAGE_POINTER)"; \
-	if test ! -f "$$pointer"; then \
-		echo "No packaged umbrella chart at $$pointer."; \
-		echo 'Run: make build-helx-chart'; \
-		exit 1; \
-	fi; \
-	package=$$(cat "$$pointer"); \
-	if test ! -f "$$package"; then \
-		echo "$$pointer names $$package, which no longer exists."; \
-		echo 'Run: make build-helx-chart to package it again.'; \
-		exit 1; \
-	fi; \
-	$(call deploy-values-files); \
-	$(call deploy-namespace); \
-	echo "Deploying $$package"; \
-	$(call deploy-summary); \
+	$(call deploy-plan,local,--pointer="$(UMBRELLA_PACKAGE_POINTER)"); \
 	$(call deploy-confirm,on-warnings); \
-	chart_args=("$$package"); \
-	$(call deploy-helm-upgrade)
+	helm "$${helm_args[@]}"
 ##> Exporting TAG keeps all four agreeing; left unset it is recomputed from HEAD
 ##> each command. Unset SERVICES to leave every image on its chart defaults.
 
@@ -1376,38 +1255,12 @@ chart-registry-login:
 #  LOCAL_VALUES_FILE, ASSUME_YES, HELM_FLAGS, PYTHON, VENV]
 helm-deploy-from-ghcr: $(PYTHON_READY)
 	@set -euo pipefail; \
-	chart="$(CHART_REGISTRY)/helx"; \
-	$(call deploy-values-files); \
-	version="$(CHART_VERSION)"; \
-	version_source=""; \
-	if test -z "$$version"; then \
-		ref=origin/develop; \
-		if ! git fetch --quiet origin develop 2>/dev/null; then \
-			echo "WARNING: could not fetch origin develop, so $$ref may be"; \
-			echo "         behind the candidate CI last published."; \
-			warnings=$$((warnings + 1)); \
-		fi; \
-		scratch=$$(mktemp -d); \
-		trap 'rm -rf "$$scratch"' EXIT; \
-		if ! git show "$$ref:$(UMBRELLA_CHART)/Chart.yaml" > "$$scratch/Chart.yaml" 2>/dev/null; then \
-			echo "Cannot read $(UMBRELLA_CHART)/Chart.yaml from $$ref, so the"; \
-			echo "current develop candidate is unknown. Name a version instead:"; \
-			echo '  make $@ CHART_VERSION=<version>'; \
-			exit 1; \
-		fi; \
-		version=$$($(PYTHON) $(CI_SCRIPT) candidate-version --chart-dir "$$scratch"); \
-		version_source=" (current develop candidate, from $$ref)"; \
-	fi; \
-	$(call deploy-namespace); \
-	echo "Deploying $$chart"; \
-	echo "  version   $$version$$version_source"; \
-	$(call deploy-summary); \
+	$(call deploy-plan,ghcr,--chart-registry="$(CHART_REGISTRY)" --chart-version="$(CHART_VERSION)" --chart-dir="$(UMBRELLA_CHART)"); \
 	echo 'You must be logged in to $(CHART_REGISTRY_HOST) before continuing, since Helm pulls'; \
 	echo 'the chart from there. If you are not, answer n, then run:'; \
 	echo '  make chart-registry-login$(if $(filter-out file,$(origin CHART_REGISTRY)), CHART_REGISTRY=$(CHART_REGISTRY))'; \
 	$(call deploy-confirm,always); \
-	chart_args=("$$chart" --version "$$version"); \
-	$(call deploy-helm-upgrade)
+	helm "$${helm_args[@]}"
 ##> While the umbrella version stays the same, each successful develop run
 ##> replaces the candidate at that version. After a version bump, the expected
 ##> candidate may not be published yet.

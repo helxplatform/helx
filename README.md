@@ -9,18 +9,48 @@ get a green answer before pushing. The CI internals are documented separately in
 [`.github/CI.md`](.github/CI.md); this section is the working developer's
 view.
 
+If you're looking for an overview of the HeLx application and and want to understand how it works, start with the [AGENTSINIT.md](AGENTSINIT.md) file. This file is primarily for agents to quickly understand the codebase, but is also
+a good starting point for anyone who wants to get plugged in.
+
 ### Prerequisites
 
-You need `git`, `helm` 3.x, and Python 3 on your PATH. CI pins Helm 3.18.6 and
-Python 3.12; anything close works locally. Docker is only needed to build images.
+You need `git`, `helm` 3.x, and Python 3.12 on your PATH. CI pins Helm 3.18.6.
+Docker is only needed to build images.
+
+See [Root Level Venv](#root-level-venv) for more information on Python tooling
+and setup.
+
+### First-time clone
+
+```bash
+make setup            # provision Python tooling, subtrees, remotes, and hooks
+```
+
+`make help` lists the setup targets and indexes the rest by topic, and
+`make help-all-vars` lists every variable the targets accept.
+
+Those topics are generated from the Makefile itself by
+[deploy/local-dev/make-help.awk](deploy/local-dev/make-help.awk), so adding a
+target means documenting it in one place.
+
+### Root-level Venv
+
+#### Python
 
 Python tooling lives in a project virtualenv, which `make setup` ensures is
 provisioned automatically, along with git remotes/service subtrees and git hooks.
 Run `make setup` to set these up. Python tooling happens once and is re-run only
-when `.github/requirements-ci.txt` changes.
+when `.github/requirements-ci.txt` changes (or if you previously had a different
+Python version than 3.12 being used in the venv; `make setup` will rebuild it to
+use 3.12 now).
 
 Other Python targets also provision `.venv` automatically the first time, so you
-can skip the explicit step and just run what you need.
+can also skip the explicit step and just run what you need. Just know that you
+must have Python 3.12 available for this to work. Here are the two main options
+to install it:
+
+- Homebrew (macOS): `brew install python@3.12`
+- uv: `uv python install 3.12`
 
 Do not `pip install` into your system Python — most modern installs are
 externally managed (PEP 668) and will refuse. To use your own interpreter
@@ -34,35 +64,6 @@ You never need to activate the virtualenv. `make` targets and the scripts in
 `.github/scripts/` invoke `.venv/bin/python` by path, which finds its own
 packages whether or not it is activated. Activation is only a convenience if you
 want to call `python` yourself.
-
-### First-time clone
-
-```bash
-make setup            # provision Python tooling, subtrees, remotes, and hooks
-```
-
-`make help` lists the setup targets and indexes the rest by topic, and
-`make help-all-vars` for every variable the targets accept.
-
-Those topics are generated from the Makefile itself by
-[deploy/local-dev/make-help.awk](deploy/local-dev/make-help.awk), so adding a
-target means documenting it in one place. Put a comment block directly above
-it, separated by a blank line from whatever came before, whose first line names
-the target:
-
-```make
-##@ ci Building and inspecting one service
-
-# docker-build SERVICE=<name>: Build one service image as CI builds it
-# Further comment lines continue the description.
-docker-build:
-```
-
-A block that does not open with `<target>:` is a note to whoever reads the
-Makefile and stays out of the help. `##@ <topic> <title>` opens a section, and
-`##>` emits a line verbatim; sections are buffered by title, so a target lands
-in the right group no matter where it sits in the file. Comments cannot expand
-`$(VARIABLES)`, so spell out anything a reader needs to see.
 
 ### Commands you will use often
 
@@ -624,6 +625,25 @@ Workflow YAML itself is linted by `actionlint` in CI only — there is no local
 target, since workflow files change rarely and CI gates them on every pull
 request. If you are editing them often, `brew install actionlint` and run
 `actionlint .github/workflows/*.yml` yourself; CI pins 1.7.12.
+
+### Documenting a new target
+
+When adding a new target, put a comment block directly above it, separated by a
+blank line from whatever came before, whose first line names the target:
+
+```make
+##@ ci Building and inspecting one service
+
+# docker-build SERVICE=<name>: Build one service image as CI builds it
+# Further comment lines continue the description.
+docker-build:
+```
+
+A block that does not open with `<target>:` is a note to whoever reads the
+Makefile and stays out of the help. `##@ <topic> <title>` opens a section, and
+`##>` emits a line verbatim; sections are buffered by title, so a target lands
+in the right group no matter where it sits in the file. Comments cannot expand
+`$(VARIABLES)`, so spell out anything a reader needs to see.
 
 ### Gotchas
 

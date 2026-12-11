@@ -84,7 +84,7 @@ Around that path:
 | `deploy/helm/helx-chart` | the umbrella chart | none | lives here |
 | `deploy/helm/values/<platform>/` | values for each cluster (see Environments) | | lives here |
 | `deploy/local-dev/` | `make help` formatter, local values-file list | | lives here |
-| `.github/` | workflows, `scripts/ci.py`, `ci/images.yaml`, lint values | | lives here |
+| `.github/` | workflows, `scripts/ci.py`, `ci/images.yaml`, `scripts/local.py`, lint values | | lives here |
 
 Subtree remotes, branches, and merge modes are the `*_URL`, `*_BRANCH`, and
 `SUBTREE_MAP` lines at the top of the `Makefile`. Upstream repositories still
@@ -121,10 +121,19 @@ each one, and which files count as its source.
   service-specific guidance and load automatically when you work in those
   directories.
 
+## Tooling
+
+Python tooling installs itself into `.venv` on first use. The venv uses Python
+3.12 (the version CI uses). Building the venv needs Python 3.12 on PATH (
+`brew install python@3.12` or `uv python install 3.12` if you have brew/uv) or
+BOOTSTRAP_PYTHON pointing at a Python 3.12. A .venv built before the pin, on
+any other version, is rebuilt from scratch on the first make run that needs
+Python. A .python-version file at the root also says 3.12, for uv and pyenv.
+It does not decide any service's Python; the service Dockerfiles do.
+
 ## Commands
 
-All from the repository root. Python tooling installs itself into `.venv` on
-first use.
+All from the repository root.
 
 | Command | What it does | Time |
 |---|---|---|

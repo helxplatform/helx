@@ -9,6 +9,9 @@ deploy/helm/helx-chart/charts/
 # Virtual environment (created on demand, or by `make ci-pip-install`)
 .venv
 
+# Python
+**/__pycache__/
+
 # Packaged charts from `make build-helx-chart`
 dist/
 

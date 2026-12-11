@@ -44,6 +44,91 @@ intentional, for two reasons:
   first, so the version a service chart names already exists in the registry by
   the time that service chart is published.
 
+## Scripts
+
+The `scripts/` directory contains three kinds of scripts:
+
+- code the workflows run
+- code only the Makefile runs
+- the tests for both
+
+If the scripts need a new package, add it to `.github/requirements-ci.txt`. The
+venv should be updated automatically when `requirements-ci.txt` changes the next
+time the scripts are run thanks to using a stamp file as a dependency of each of
+the targets (`PYTHON_READY` evaluates the `PYTHON` being used and decides if
+`VENV_STAMP` is old, and if it is, it rebuilds the venv).
+
+### ci.py
+
+The `ci.py` script is the main entrypoint for the CI workflow. It is run by the
+workflow and by the Makefile. Also, editing `ci.py` on a pull request rebuilds
+every image because `REBUILD_ALL_IMAGE_PATHS` lists it. That's intentional.
+
+Requirements:
+- Python 3.12 plus the requirements listed in `.github/requirements-ci.txt`
+- Locally, Make builds `.venv` before running `ci.py`
+
+### helm-build-chart.sh
+
+The `helm-build-chart.sh` script builds one chart, the same way in both CI and
+locally. It gathers the chart's dependencies (taking charts from the checkout
+when they exist), lints with the CI lint values (see
+`.github/helm/lint-values/`), checks to make sure `allowPrivilegeEscalation` is
+not enabled, and packages the chart.
+
+Usage:
+
+```sh
+helm-build-chart.sh CHART_DIR [--local-images TAG "SERVICES"|all [REGISTRY] | \
+  --develop-images TAG]
+```
+
+In CI it is run by the `publish-charts` action, which every chart job in all
+three workflows uses. It adds --develop-images only for develop's candidate.
+Locally, make build-chart, make build-common-chart, and make build-helx-chart
+run it. It's shared between CI and local builds so they can't drift apart.
+
+In CI, it writes `chart-name`, `chart-version`, and `package` to
+`$GITHUB_OUTPUT`. Otherwise it prints the package path. If `CHART_PACKAGE_DIR`
+is set, it puts the package there.
+
+### helm-preflight.sh
+
+The `helm-preflight.sh` script is run by the `publish-charts` action (CI-only),
+just before publishing a released (non--develop) chart. It stops a released
+chart version from being overwritten in the registry. This script queries the
+registry, so it isn't for local use.
+
+Usage:
+
+```sh
+helm-preflight.sh OCI_REGISTRY CHART_DIR [LOCAL_PACKAGE]
+```
+
+Outcomes:
+
+| What it finds | Result |
+| --- | --- |
+| That name and version isn't in the registry | `publish-needed=true` |
+| It exists, and its contents match exactly | `publish-needed=false`, so rerunning a publish is harmless. It unpacks the dependency archives inside the package too, so a difference in gzip timestamps alone doesn't count. |
+| It exists with different contents | fails, blocks publishing |
+| No local package was given, but the version exists | fails, blocks publishing |
+| Any unclear answer from the registry | fails, blocks publishing |
+
+### local.py
+
+The `local.py` script is a helper for local development only. No CI workflow
+runs it. `local.py` builds a "plan" of what the Makefile should run and passes
+it back to the Makefile, which then executes it. `local.py` only prints data
+for Make to stdout. All messages go to stderr.
+
+`local.py` imports `ci.py` so `ci.py` should be careful to never import
+`local.py` in return. The test `test_ci_never_imports_local` verifies this,
+just in case.
+
+The README's DevEx section is the user-facing guide to the targets `local.py`
+supports.
+
 ## CI validation
 
 `CI` runs on every pull request and on manual dispatch. Its stable
@@ -419,7 +504,7 @@ dependencies. Publication chart jobs elevate that permission to
 `packages: write`. Personal package access is not inherited by `GITHUB_TOKEN`:
 it represents the workflow repository, not the person who triggered the run.
 
-## Develop candidate channel
+## Develop candidate
 
 Every push to `develop` republishes one deployable candidate of the umbrella:
 
@@ -612,21 +697,12 @@ required.
 | Pre-push tests | `make ci-tests` | Before pushing, as part of `make pre-push`. |
 | Post-push tests | `make ci-tests-all` | In the self-test job of all three CI workflows. CI reruns the pre-push tests, then runs the additional checks. |
 
-When adding a test, ask **“Should this block a local push?”** If yes, put it in
-`scripts/test_*.py`; otherwise use `scripts/integration_*.py`. These are Make's
-discovery patterns, not requirements about how a test is implemented. To run
-the post-push suite locally, put Helm on `PATH` (CI uses 3.18.6). No registry
-or cluster is needed.
-
-Install the one Python dependency and run focused checks:
+If you want to run most of what CI does, run:
 
 ```bash
-python3 -m pip install -r .github/requirements-ci.txt
-make ci-tests
+make ci-tests-all
 make ci-validate-everything
 make ci-check-versions BASE=origin/develop
-make check-locks
-bash -n .github/scripts/helm-build-chart.sh .github/scripts/helm-preflight.sh
 make build-common-chart
 make build-helx-chart
 git diff --check

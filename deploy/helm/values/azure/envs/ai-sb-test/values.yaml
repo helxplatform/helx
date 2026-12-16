@@ -22,6 +22,9 @@ resty:
     nginxTLSSecret: ai-sandbox-test.renci.org-tls
   service:
     serverName: ai-sandbox-test.renci.org
+  ingress:
+    annotations:
+      cert-manager.io/cluster-issuer: letsencrypt
 ui:
   config:
     appstore_asset_base_url: https:\/\/raw.githubusercontent.com\/helxplatform\/appstore

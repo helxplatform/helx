@@ -207,7 +207,7 @@ must set. `deploy/local-dev/local-values-files.env` (gitignored; copy the
 
 | Platform | Cluster | Notes |
 |---|---|---|
-| `azure` | AKS | An Azure Policy rejects any container without `allowPrivilegeEscalation: false`; the umbrella build checks this for every `azure/envs/*`. resty `dnsResolver: 10.0.0.10`. cert-manager cannot issue resty's TLS Secret there, so it is created separately. |
+| `azure` | AKS | An Azure Policy rejects any container without `allowPrivilegeEscalation: false`; the umbrella build checks this for every `azure/envs/*`. resty `dnsResolver: 10.0.0.10`. cert-manager can only issue resty's TLS Secret if the `k8sazurev1ingresshttpsonly` policy is set to `dryrun` mode (like for ai-sandbox). Run `kubectl get` on it to check your cluster's policy. Otherwise, it is created separately. |
 | `sterling` | RENCI on-prem Kubernetes (Kubespray); env `helx-test` | resty uses the default resolver, `kube-dns.kube-system.svc.cluster.local`. |
 | `ashe` | OpenShift without GitHub access | resty `dnsResolver: 172.30.0.10`; the app catalog comes through resty's artifact cache. |
 

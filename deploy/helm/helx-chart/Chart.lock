@@ -10,7 +10,7 @@ dependencies:
   version: 0.1.8
 - name: helx-ldap
   repository: oci://ghcr.io/helxplatform/helm-charts
-  version: 0.3.5
+  version: 0.3.6
 - name: ldap-sync
   repository: oci://ghcr.io/helxplatform/helm-charts
   version: 3.0.9
@@ -26,5 +26,5 @@ dependencies:
 - name: user-mutator
   repository: oci://ghcr.io/helxplatform/helm-charts
   version: 2.2.6
-digest: sha256:5417363cf2db1562f531f5bec7710900c0348e46365af60e01f07a215ff14269
-generated: '2026-12-11T21:41:15.004997+00:00'
+digest: sha256:c6dabf30851fed08710583d7dd3690bffd4c0fb349be40f50e48e59a3b7137c1
+generated: '2026-12-16T16:23:52.704080+00:00'

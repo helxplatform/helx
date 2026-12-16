@@ -509,8 +509,8 @@ class CandidateChannelTests(TempTreeTest):
         self.write_chart("services/appstore/chart", name="appstore", app_version="3.6.4")
         self.write_chart("services/sockets/chart", name="sockets", app_version="2.1.0")
         self.write_chart("services/loose/chart", name="loose", app_version="1.0.0")
-        self.config = self.write(
-            "images.yaml",
+        self.write(
+            str(ci.IMAGES_FILE),
             json.dumps(
                 {
                     "registry": ci.REGISTRY,
@@ -552,25 +552,35 @@ class CandidateChannelTests(TempTreeTest):
             ),
         )
 
-    def test_candidate_version_is_a_prerelease_below_the_release(self) -> None:
-        candidate = ci.candidate_version("4.5.6", "develop")
+    def run_cli(self, *argv: str) -> int:
+        with patch.object(ci, "ROOT", self.root):
+            return ci.main(argv)
+
+    def github_outputs(self, *argv: str) -> dict[str, str]:
+        path = self.write("github-output")
+        self.assertEqual(self.run_cli(*argv, "--github-output", str(path)), 0)
+        return dict(line.split("=", 1) for line in path.read_text().splitlines())
+
+    def test_candidate_version_defaults_to_develop_and_prints_a_prerelease(self) -> None:
+        with contextlib.redirect_stdout(io.StringIO()) as output:
+            self.assertEqual(self.run_cli("candidate-version"), 0)
+        candidate = output.getvalue().strip()
         self.assertEqual(candidate, "4.5.6-develop")
         self.assertLess(ci.SemVer.parse(candidate), ci.SemVer.parse("4.5.6"))
 
-    def test_candidate_version_rejects_prerelease_input_and_bad_channels(self) -> None:
-        with self.assertRaisesRegex(ci.CIError, "prerelease"):
-            ci.candidate_version("4.5.6-develop", "develop")
-        for channel in ("Develop", "de_velop", "", "-develop"):
-            with self.assertRaisesRegex(ci.CIError, "Channel"):
-                ci.candidate_version("4.5.6", channel)
+    def test_candidate_version_outputs_for_each_build_kind(self) -> None:
+        for kind in ("local", "develop"):
+            with self.subTest(kind=kind):
+                self.assertEqual(
+                    self.github_outputs("candidate-version", "--kind", kind),
+                    {"base-version": "4.5.6", "version": f"4.5.6-{kind}"},
+                )
 
-    def test_candidate_image_tag_shortens_the_commit(self) -> None:
-        self.assertEqual(
-            ci.candidate_image_tag("develop", "e3452604aaaabbbbccccddddeeeeffff00001111"),
-            "develop-e345260",
-        )
-        with self.assertRaisesRegex(ci.CIError, "hexadecimal"):
-            ci.candidate_image_tag("develop", "not-a-sha")
+    def test_candidate_version_rejects_prerelease_input_and_arbitrary_kinds(self) -> None:
+        with self.assertRaisesRegex(ci.CIError, "prerelease"):
+            ci.candidate_version("4.5.6-develop")
+        with captured_stderr(), self.assertRaises(SystemExit):
+            self.run_cli("candidate-version", "--kind", "qa")
 
     def test_deep_merge_keeps_unrelated_existing_values(self) -> None:
         base = {"global": {"keep": True}, "appstore": {"replicas": 2}}
@@ -580,34 +590,85 @@ class CandidateChannelTests(TempTreeTest):
         self.assertEqual(merged["global"], {"keep": True})
         self.assertEqual(merged["appstore"], {"replicas": 2, "image": {"tag": "develop-abc1234"}})
 
-    def test_candidate_values_cover_locked_dependencies_only(self) -> None:
-        overlay = ci.candidate_values(
-            self.root, "develop", "e3452604aaaabbbb", config_path=self.config
+    def test_develop_tag_flows_from_every_planned_image_to_only_locked_images(self) -> None:
+        outputs = self.github_outputs(
+            "image-matrix", "--all", "--develop-commit", "e3452604aaaabbbbccccddddeeeeffff00001111"
         )
+        tag = outputs["image-tag"]
+        self.assertEqual(tag, "develop-e345260")
+        matrix = json.loads(outputs["matrix"])
         self.assertEqual(
-            overlay,
+            {entry["name"]: entry["tag"] for entry in matrix},
+            {"appstore": tag, "sockets-monitoring": tag, "loose": tag},
+        )
+        self.assertEqual(self.run_cli("candidate-values", "--tag", tag, "--output", "pins.yaml"), 0)
+        self.assertEqual(
+            ci.read_yaml(self.root / "pins.yaml"),
             {
-                "appstore": {"image": {"tag": "develop-e345260"}},
-                "sockets": {"monitoring": {"image": {"tag": "develop-e345260"}}},
+                "appstore": {"image": {"tag": tag}},
+                "sockets": {"monitoring": {"image": {"tag": tag}}},
             },
         )
 
-    def test_candidate_matrix_pins_every_image_to_one_tag(self) -> None:
-        matrix = ci.image_matrix(
-            self.root,
-            all_images=True,
-            config_path=self.config,
-            channel="develop",
-            commit="e3452604aaaabbbb",
-        )
+    def test_matrix_without_develop_commit_has_only_per_chart_tags(self) -> None:
+        outputs = self.github_outputs("image-matrix", "--all")
+        self.assertEqual(set(outputs), {"matrix"})
         self.assertEqual(
-            {entry["name"] for entry in matrix}, {"appstore", "sockets-monitoring", "loose"}
+            {entry["name"]: entry["tag"] for entry in json.loads(outputs["matrix"])},
+            {"appstore": "v3.6.4", "sockets-monitoring": "v2.1.0", "loose": "v1.0.0"},
         )
-        self.assertEqual({entry["tag"] for entry in matrix}, {"develop-e345260"})
 
-    def test_candidate_matrix_requires_a_commit(self) -> None:
-        with self.assertRaisesRegex(ci.CIError, "commit"):
-            ci.image_matrix(self.root, all_images=True, config_path=self.config, channel="develop")
+    def test_develop_matrix_rejects_bad_shas_without_writing_outputs(self) -> None:
+        path = self.root / "github-output"
+        for sha in ("", "abc123", "DEADBEE", "not-a-sha", "0" * 41):
+            with self.subTest(sha=sha), captured_stderr() as error:
+                status = self.run_cli(
+                    "image-matrix", "--all", "--develop-commit", sha, "--github-output", str(path)
+                )
+                self.assertNotEqual(status, 0)
+                self.assertIn("hexadecimal", error.getvalue())
+                self.assertFalse(path.exists())
+
+    def test_develop_tag_does_not_bypass_app_version_validation(self) -> None:
+        self.write_chart("services/loose/chart", name="loose", app_version="invalid")
+        with captured_stderr() as error:
+            status = self.run_cli(
+                "image-matrix", "--all", "--develop-commit", "b27f1fa", "--github-output", "outputs"
+            )
+        self.assertNotEqual(status, 0)
+        self.assertIn("loose appVersion", error.getvalue())
+        self.assertFalse((self.root / "outputs").exists())
+
+    def test_selective_merge_preserves_unrelated_values(self) -> None:
+        path = self.write("values.yaml", "appstore: {replicas: 2}\nsockets: {enabled: false}\n")
+        status = self.run_cli(
+            "candidate-values", "--services", "appstore", "--tag", "test-login",
+            "--registry", "localhost:5000", "--merge-into", str(path),
+        )
+        self.assertEqual(status, 0)
+        self.assertEqual(ci.read_yaml(path), {
+            "appstore": {
+                "replicas": 2,
+                "image": {"tag": "test-login", "repository": "localhost:5000/appstore"},
+            },
+            "sockets": {"enabled": False},
+        })
+
+    def test_an_explicitly_selected_off_lock_service_is_rejected(self) -> None:
+        with captured_stderr() as error:
+            status = self.run_cli(
+                "candidate-values", "--tag", "test-login", "--services", "appstore loose",
+                "--output", "pins.yaml",
+            )
+        self.assertNotEqual(status, 0)
+        self.assertIn("Not an umbrella dependency", error.getvalue())
+        self.assertIn("loose", error.getvalue())
+        self.assertFalse((self.root / "pins.yaml").exists())
+
+    def test_candidate_values_requires_a_tag(self) -> None:
+        with captured_stderr() as error, self.assertRaises(SystemExit):
+            self.run_cli("candidate-values", "--output", "pins.yaml")
+        self.assertIn("--tag", error.getvalue())
 
 
 class LockDigestTests(unittest.TestCase):
@@ -1118,10 +1179,9 @@ class LocalServiceBuildTests(TempTreeTest):
 
     def test_only_the_named_service_is_pinned(self) -> None:
         overlay = ci.candidate_values(
-            self.root, "local", "abc1234", config_path=self.config,
-            services=["worker"], tag="dev-1",
+            self.root, "dev-1", config_path=self.config, services=["worker"]
         )
-        # api keeps its released tag by being absent from the overlay entirely.
+        # api keeps its chart defaults by being absent from the overlay entirely.
         self.assertEqual(
             overlay,
             {"worker": {"image": {"tag": "dev-1"}, "sidecar": {"image": {"tag": "dev-1"}}}},
@@ -1129,7 +1189,7 @@ class LocalServiceBuildTests(TempTreeTest):
 
     def test_no_filter_still_pins_everything(self) -> None:
         overlay = ci.candidate_values(
-            self.root, "develop", "abc1234def", config_path=self.config
+            self.root, "develop-abc1234", config_path=self.config
         )
         self.assertEqual(
             overlay,
@@ -1142,13 +1202,9 @@ class LocalServiceBuildTests(TempTreeTest):
             },
         )
 
-    def test_an_empty_tag_falls_back_to_the_channel_tag(self) -> None:
-        # helm-build-chart.sh passes an empty CHART_IMAGE_TAG to mean "unset".
-        overlay = ci.candidate_values(
-            self.root, "local", "abc1234", config_path=self.config,
-            services=["worker"], tag="",
-        )
-        self.assertEqual(overlay["worker"]["image"]["tag"], "local-abc1234")
+    def test_an_explicitly_empty_tag_does_not_invent_a_pin(self) -> None:
+        with self.assertRaisesRegex(ci.CIError, "omit TAG for the local default"):
+            ci.candidate_values(self.root, "", config_path=self.config, services=["worker"])
 
     def test_a_custom_registry_replaces_the_configured_one(self) -> None:
         with captured_stderr():
@@ -1168,8 +1224,7 @@ class LocalServiceBuildTests(TempTreeTest):
         # Pushing elsewhere is useless if the chart still names Harbor, so the
         # repository beside each tag key is rewritten too.
         overlay = ci.candidate_values(
-            self.root, "local", "abc1234", config_path=self.config,
-            services=["worker"], tag="dev-1", registry="localhost:5000",
+            self.root, "dev-1", config_path=self.config, services=["worker"], registry="localhost:5000",
         )
         self.assertEqual(
             overlay,
@@ -1192,8 +1247,7 @@ class LocalServiceBuildTests(TempTreeTest):
     def test_without_a_registry_the_repository_is_left_alone(self) -> None:
         # Overriding it unasked would rewrite values the chart already ships.
         overlay = ci.candidate_values(
-            self.root, "local", "abc1234", config_path=self.config,
-            services=["worker"], tag="dev-1",
+            self.root, "dev-1", config_path=self.config, services=["worker"]
         )
         self.assertEqual(
             overlay,
@@ -1267,8 +1321,7 @@ class LocalServiceBuildTests(TempTreeTest):
         for bad in ("not a tag", "-leading", "x" * 200):
             with self.subTest(tag=bad), self.assertRaisesRegex(ci.CIError, "valid OCI image tag"):
                 ci.candidate_values(
-                    self.root, "local", "abc1234", config_path=self.config,
-                    services=["worker"], tag=bad,
+                    self.root, bad, config_path=self.config, services=["worker"]
                 )
 
 
@@ -1396,13 +1449,9 @@ class ServicesAllTests(unittest.TestCase):
             r"\$\(ALL_IMAGE_SERVICES\),\$\(SERVICES\)\)",
         )
 
-    def test_every_services_consumer_reads_the_expanded_list(self) -> None:
-        # --services and CHART_CHANNEL_SERVICES are the two values ci.py
-        # validates against the image inventory; both take the expansion.
+    def test_image_plan_services_use_the_expanded_list(self) -> None:
         self.assertIn('--services "$(RESOLVED_SERVICES)"', self.text)
-        self.assertIn('CHART_CHANNEL_SERVICES="$$services"', self.text)
         self.assertNotIn('--services "$(SERVICES)"', self.text)
-        self.assertNotIn('CHART_CHANNEL_SERVICES="$(SERVICES)"', self.text)
 
     def test_every_target_reading_services_rejects_all_plus_names(self) -> None:
         # 'all ui' would expand to every service and silently drop the 'ui' the
@@ -1439,6 +1488,7 @@ class HelpLayoutTests(unittest.TestCase):
                 "ci-validate-everything",
                 "ci-check-versions",
                 "ci-tests",
+                "ci-tests-all",
                 "pre-push",
                 "install-hooks",
                 "pull-develop",
@@ -1973,6 +2023,167 @@ class ServiceAboveReleaseTests(GitFixtureTest):
         self.check(release_ref=self.base)
 
 
+class UnreleasedImageTests(GitFixtureTest):
+    """A local build should say so before a cluster finds v<appVersion> missing.
+
+    History: "early" has only api 1.0.0; "released" (what main has published)
+    adds worker 2.0.0, which owns two images. The working tree starts there.
+    """
+
+    def build_fixture(self) -> None:
+        self.write(
+            "images.yaml",
+            json.dumps(
+                {
+                    "registry": ci.REGISTRY,
+                    "images": [
+                        {
+                            "name": name,
+                            "component": component,
+                            "chart": f"services/{component}/chart",
+                            "repository": repository,
+                            "context": f"services/{component}",
+                            "dockerfile": f"services/{component}/Dockerfile",
+                            "sources": [f"services/{component}"],
+                            "excludes": [],
+                            **({"tag_path": tag_path} if tag_path else {}),
+                        }
+                        for name, component, repository, tag_path in (
+                            ("api", "api", "api", None),
+                            ("worker", "worker", "worker", None),
+                            ("worker-sidecar", "worker", "worker/sidecar", "sidecar.image.tag"),
+                        )
+                    ],
+                }
+            ),
+        )
+        self.write_umbrella()
+        self.write(
+            "deploy/helm/helx-chart/values.yaml",
+            "api:\n  enabled: true\nworker:\n  enabled: true\n",
+        )
+        self.set_chart("api", "1.0.0", "1.0.0", values='image:\n  tag: ""\n')
+        self.commit("api 1.0.0")
+        self.git("branch", "early")
+        self.set_chart(
+            "worker", "2.0.0", "2.0.0",
+            values='image:\n  tag: ""\nsidecar:\n  image:\n    tag: ""\n',
+        )
+        self.commit("worker 2.0.0")
+        self.git("branch", "released")
+
+    def write_umbrella(self, *, api: str = "1.0.0", worker: str = "2.0.0") -> None:
+        """Pin both charts in the umbrella's Chart.yaml and its matching lock."""
+        dependencies = "dependencies:\n" + "".join(
+            f"  - name: {name}\n    version: {version}\n"
+            "    repository: oci://example.invalid/charts\n"
+            for name, version in (("api", api), ("worker", worker))
+        )
+        self.write_chart(
+            "deploy/helm/helx-chart", name="helx", version="4.6.2", dependencies=dependencies
+        )
+        self.write("deploy/helm/helx-chart/Chart.lock", dependencies)
+
+    def set_chart(
+        self, component: str, version: str, app_version: str, *, values: str | None = None
+    ) -> None:
+        self.write_chart(
+            f"services/{component}/chart",
+            name=component,
+            version=version,
+            app_version=app_version,
+        )
+        if values is not None:
+            self.write(f"services/{component}/chart/values.yaml", values)
+
+    def unreleased(
+        self, pinned: list[str] | None = None, release_ref: str = "released"
+    ) -> list[tuple[dict[str, Any], str, str | None]]:
+        return ci.unreleased_images(
+            self.root, pinned, release_ref=release_ref, config_path=self.root / "images.yaml"
+        )
+
+    def found(
+        self, pinned: list[str] | None = None, release_ref: str = "released"
+    ) -> list[tuple[str, str, str | None]]:
+        return [
+            (image["name"], local, released)
+            for image, local, released in self.unreleased(pinned, release_ref)
+        ]
+
+    def test_charts_matching_main_are_released(self) -> None:
+        self.assertEqual(self.found(), [])
+
+    def test_an_image_change_not_yet_on_main_is_reported(self) -> None:
+        self.set_chart("api", "1.0.1", "1.1.0")
+        self.write_umbrella(api="1.0.1")
+        self.assertEqual(self.found(), [("api", "1.1.0", "1.0.0")])
+
+    def test_every_image_of_an_unreleased_chart_is_reported(self) -> None:
+        self.set_chart("worker", "2.0.1", "2.1.0")
+        self.write_umbrella(worker="2.0.1")
+        self.assertEqual(
+            self.found(),
+            [("worker", "2.1.0", "2.0.0"), ("worker-sidecar", "2.1.0", "2.0.0")],
+        )
+
+    def test_a_pinned_service_uses_its_own_tag(self) -> None:
+        self.set_chart("api", "1.0.1", "1.1.0")
+        self.write_umbrella(api="1.0.1")
+        self.assertEqual(self.found(["api"]), [])
+
+    def test_only_a_build_pinning_something_takes_a_chart_off_the_lock(self) -> None:
+        # The umbrella still pins api 1.0.0. A build pinning nothing matches
+        # local charts by version too, so it pulls the published api 1.0.0,
+        # whose image main built. Pinning anything makes it a local build,
+        # which takes the local api by name, along with its unbuilt image.
+        self.set_chart("api", "1.0.1", "1.1.0")
+        self.assertEqual(self.found(), [])
+        self.assertEqual(self.found(["worker"]), [("api", "1.1.0", "1.0.0")])
+
+    def test_a_tag_set_in_values_is_not_judged(self) -> None:
+        self.set_chart("api", "1.0.1", "1.1.0")
+        self.write_umbrella(api="1.0.1")
+        with self.subTest("umbrella values"):
+            self.write(
+                "deploy/helm/helx-chart/values.yaml",
+                "api:\n  image:\n    tag: custom\nworker:\n  enabled: true\n",
+            )
+            self.assertEqual(self.found(), [])
+        self.write("deploy/helm/helx-chart/values.yaml", "api:\n  enabled: true\n")
+        with self.subTest("chart values"):
+            self.write("services/api/chart/values.yaml", "image:\n  tag: custom\n")
+            self.assertEqual(self.found(), [])
+
+    def test_an_app_version_below_main_was_released_on_the_way_up(self) -> None:
+        self.set_chart("api", "1.0.0", "0.9.0")
+        self.assertEqual(self.found(), [])
+
+    def test_a_chart_main_never_published_is_reported(self) -> None:
+        self.assertEqual(
+            self.found(release_ref="early"),
+            [("worker", "2.0.0", None), ("worker-sidecar", "2.0.0", None)],
+        )
+
+    def test_an_unavailable_release_ref_is_an_error(self) -> None:
+        with self.assertRaisesRegex(ci.CIError, "not available"):
+            self.found(release_ref="missing")
+
+    def test_the_warning_names_each_image_and_how_to_override_it(self) -> None:
+        self.set_chart("api", "1.0.1", "1.1.0")
+        self.write_umbrella(api="1.0.1")
+        text = ci.unreleased_images_warning(self.unreleased(release_ref="early"), "early")
+        self.assertIn(f"{ci.REGISTRY}/api:v1.1.0  (early has appVersion 1.0.0)", text)
+        self.assertIn(f"{ci.REGISTRY}/worker/sidecar:v2.0.0  (not on early yet)", text)
+        self.assertIn(
+            'HELM_FLAGS="--set api.image.tag=develop-<short-sha> '
+            "--set worker.image.tag=develop-<short-sha> "
+            '--set worker.sidecar.image.tag=develop-<short-sha>"',
+            text,
+        )
+
+
+
 class PrivilegeEscalationTests(TempTreeTest):
     def write_platform(self, platform: str, *environments: str) -> None:
         self.write(f"deploy/helm/values/{platform}/defaults/values.yaml", "{}\n")
@@ -2193,6 +2404,40 @@ class WorkflowShellSyntaxTests(unittest.TestCase):
                     )
                     checked += 1
         self.assertGreater(checked, 10, "suspiciously few run blocks discovered")
+
+
+class DevelopPublicationWiringTests(unittest.TestCase):
+    """An empty candidate tag would select release packaging in the shared action."""
+
+    github = SCRIPT.resolve().parents[1]
+
+    def test_only_develop_publishes_with_the_planned_image_tag(self) -> None:
+        tagged_calls = []
+        for workflow in (self.github / "workflows").glob("*.yml"):
+            jobs = yaml.safe_load(workflow.read_text())["jobs"]
+            for job_id, job in jobs.items():
+                for step in job.get("steps", []):
+                    if step.get("uses") != "./.github/actions/publish-charts":
+                        continue
+                    inputs = step["with"]
+                    if "develop-image-tag" not in inputs:
+                        continue
+                    tagged_calls.append((workflow.name, job_id))
+                    self.assertIn("publish-images", job["needs"])
+                    self.assertIn("plan-images", job["needs"])
+                    self.assertEqual(jobs["plan-images"]["outputs"]["image-tag"], "${{ steps.plan.outputs.image-tag }}")
+                    self.assertEqual(job["env"]["DEVELOP_IMAGE_TAG"], "${{ needs.plan-images.outputs.image-tag }}")
+                    self.assertEqual(inputs["develop-image-tag"], "${{ env.DEVELOP_IMAGE_TAG }}")
+                    self.assertEqual(inputs["publish"], "true")
+        self.assertEqual(tagged_calls, [("develop.yml", "publish-candidate")])
+
+    def test_candidate_bypasses_only_release_preflight_not_permission_to_push(self) -> None:
+        action = yaml.safe_load((self.github / "actions/publish-charts/action.yml").read_text())
+        steps = {step["id"]: step for step in action["runs"]["steps"] if "id" in step}
+        self.assertEqual(action["inputs"]["develop-image-tag"]["default"], "")
+        self.assertEqual(steps["preflight"]["if"], "inputs.publish == 'true' && inputs.develop-image-tag == ''")
+        self.assertEqual(steps["push"]["if"], "inputs.publish == 'true' && "
+                         "(inputs.develop-image-tag != '' || steps.preflight.outputs.publish-needed == 'true')")
 
 
 class VersionCheckWiringTests(unittest.TestCase):

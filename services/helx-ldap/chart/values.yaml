@@ -54,6 +54,7 @@ openldap:
   # containers change identity; they write only to emptyDir volumes, which
   # podSecurityContext.fsGroup 1001 keeps writable. On OpenShift, set enabled
   # to false so the SCC allocates IDs.
+  #
   # UNCDSR-182: confirmed via a live crash (bind(6) failed errno=2 -- slapd
   # couldn't create its pid/args files) and direct image inspection
   # (jpgouin/openldap, a Bitnami-pattern build) that a single emptyDir
@@ -104,9 +105,16 @@ openldap:
         # attribute-preservation step, which Kubernetes then reports as a
         # crash. Plain -r copies the content without touching timestamps.
         - cp -r /opt/bitnami/openldap/share/. /openldap-share-seed/
+      # No runAsUser here. We usually set containerSecurityContext.enabled to
+      # false on OpenShift to force the SCC to choose a runAsUser ID that fits
+      # that namespace's allowed range, but containerSecurityContext.enabled
+      # unfortunately doesn't reach this container. Setting the ID to something
+      # specific would make OpenShift reject the whole pod if that user ID isn't
+      # in the allowed range for that namespace. The image already runs as 1001
+      # wherever no ID is assigned, so other clusters don't need to set
+      # runAsUser here either.
       securityContext:
         allowPrivilegeEscalation: false
-        runAsUser: 1001
         runAsNonRoot: true
         readOnlyRootFilesystem: true
         capabilities:

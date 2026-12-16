@@ -129,10 +129,11 @@ first use.
 | Command | What it does | Time |
 |---|---|---|
 | `make ci-validate-everything` | chart metadata, locks, `.helmignore`, and `images.yaml` | under a second |
-| `make ci-tests` | unit tests for `ci.py` | about 10 seconds |
+| `make ci-tests` | pre-push tests, also run by `make pre-push` | about 10 seconds |
+| `make ci-tests-all` | post-push tests, including the pre-push tests, as run in CI | about 30 seconds |
 | `make ci-check-versions` | the version gate (see "What a change costs") | a few seconds |
 | `make check-locks` | every `Chart.lock` matches its `Chart.yaml` | under a second |
-| `make pre-push` | all of the above plus `git diff --check` | under 15 seconds |
+| `make pre-push` | pre-push tests, metadata, version and lock checks, and `git diff --check` | about 15 seconds |
 | `make build-chart SERVICE=<name>` | vendor dependencies, lint, and package one chart | a second or two |
 | `make build-helx-chart` | package the umbrella into `dist/charts` | depends on network |
 | `make docker-build SERVICE=<name>` | build one image as CI does | minutes |
@@ -206,7 +207,7 @@ must set. `deploy/local-dev/local-values-files.env` (gitignored; copy the
 
 | Platform | Cluster | Notes |
 |---|---|---|
-| `azure` | AKS | An Azure Policy rejects any container without `allowPrivilegeEscalation: false`; the umbrella build checks this for every `azure/envs/*`. resty `dnsResolver: 10.0.0.10`. cert-manager cannot issue resty's TLS Secret there, so it is created separately. |
+| `azure` | AKS | An Azure Policy rejects any container without `allowPrivilegeEscalation: false`; the umbrella build checks this for every `azure/envs/*`. resty `dnsResolver: 10.0.0.10`. cert-manager can only issue resty's TLS Secret if the `k8sazurev1ingresshttpsonly` policy is set to `dryrun` mode (like for ai-sandbox). Run `kubectl get` on it to check your cluster's policy. Otherwise, it is created separately. |
 | `sterling` | RENCI on-prem Kubernetes (Kubespray); env `helx-test` | resty uses the default resolver, `kube-dns.kube-system.svc.cluster.local`. |
 | `ashe` | OpenShift without GitHub access | resty `dnsResolver: 172.30.0.10`; the app catalog comes through resty's artifact cache. |
 

@@ -44,7 +44,7 @@ SEMVER_RE = re.compile(
     r"(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$"
 )
 DIGEST_RE = re.compile(r"^Digest:\s*(sha256:[0-9a-f]{64})\s*$", re.MULTILINE)
-CHANNEL_RE = re.compile(r"^[a-z][0-9a-z]*(?:-[0-9a-z]+)*$")
+CANDIDATE_KINDS = ("local", "develop")
 COMMIT_RE = re.compile(r"^[0-9a-f]{7,40}$")
 VALUES_PART_RE = re.compile(r"^[A-Za-z_][0-9A-Za-z_-]*$")
 SHORT_SHA_LENGTH = 7
@@ -476,6 +476,16 @@ def values_path_exists(values: Any, path: str) -> bool:
             return False
         current = current[part]
     return True
+
+
+def values_at(values: Any, path: str) -> Any:
+    """Return the value at a dotted path in a values mapping, or None if absent."""
+    current = values
+    for part in path.split("."):
+        if not isinstance(current, dict):
+            return None
+        current = current.get(part)
+    return current
 
 
 def lock_digest(chart_data: dict[str, Any], locked: list[Dependency]) -> str:
@@ -1427,8 +1437,7 @@ def image_matrix(
     target: str | None = None,
     base: str | None = None,
     config_path: Path | None = None,
-    channel: str | None = None,
-    commit: str | None = None,
+    image_tag: str | None = None,
 ) -> list[dict[str, Any]]:
     """Select images for CI and build their versioned job matrix entries."""
     config = load_images_config(config_path or root / IMAGES_FILE)
@@ -1463,17 +1472,12 @@ def image_matrix(
         data = read_yaml(chart_file(_configured_path(root, image["chart"], f"{image['name']}.chart")))
         app_version = metadata_value(data, "appVersion", str(chart_file(image["chart"])))
         SemVer.parse(app_version, f"{image['component']} appVersion")
-        if channel is None:
-            entry["tag"] = f"v{app_version}"
-        else:
-            if commit is None:
-                raise CIError("A candidate image matrix requires the building commit")
-            entry["tag"] = candidate_image_tag(channel, commit)
+        entry["tag"] = image_tag if image_tag is not None else f"v{app_version}"
         matrix.append(entry)
     return matrix
 
 
-def empty_image() -> dict[str, Any]:
+def empty_image(tag: str = "") -> dict[str, Any]:
     """Return a placeholder matrix entry when no images need building."""
     return {
         "name": "none changed",
@@ -1485,7 +1489,7 @@ def empty_image() -> dict[str, Any]:
         "dockerfile": "",
         "sources": [],
         "excludes": [],
-        "tag": "",
+        "tag": tag,
     }
 
 
@@ -1508,32 +1512,23 @@ def service_chart_matrix(root: Path) -> list[str]:
     return sorted(charts) or ["__none__"]
 
 
-def validate_channel(channel: str) -> str:
-    """Validate a candidate channel name usable as a SemVer prerelease identifier."""
-    if not isinstance(channel, str) or not CHANNEL_RE.fullmatch(channel):
-        raise CIError(f"Channel must be lowercase alphanumeric with dashes: {channel!r}")
-    return channel
-
-
-def short_commit(commit: str) -> str:
-    """Return the short SHA embedded in candidate image tags."""
+def develop_image_tag(commit: str) -> str:
+    """Return the image tag for a develop build without resolving any Git refs."""
     if not isinstance(commit, str) or not COMMIT_RE.fullmatch(commit.strip()):
         raise CIError(f"Commit must be a hexadecimal Git SHA: {commit!r}")
-    return commit.strip()[:SHORT_SHA_LENGTH]
+    return f"develop-{commit.strip()[:SHORT_SHA_LENGTH]}"
 
 
-def candidate_version(version: str, channel: str) -> str:
-    """Return the mutable prerelease chart version published for a channel."""
+def candidate_version(version: str, kind: str = "develop") -> str:
+    """Return the prerelease umbrella version for a local or develop build."""
+    if kind not in CANDIDATE_KINDS:
+        raise CIError(f"Candidate kind must be one of {', '.join(CANDIDATE_KINDS)}: {kind!r}")
     if SemVer.parse(version, "chart version").prerelease:
         raise CIError(f"Cannot build a candidate from prerelease version {version!r}")
-    candidate = f"{str(version).strip()}-{validate_channel(channel)}"
+    candidate = f"{str(version).strip()}-{kind}"
     SemVer.parse(candidate, "candidate chart version")
     return candidate
 
-
-def candidate_image_tag(channel: str, commit: str) -> str:
-    """Return the immutable image tag published for one candidate build."""
-    return f"{validate_channel(channel)}-{short_commit(commit)}"
 
 
 def assign_values_path(values: dict[str, Any], path: str, value: str) -> None:
@@ -1593,7 +1588,9 @@ def warn_if_registry_omits_project(prefix: str, supplied: str) -> None:
 
 
 def validate_image_tag(tag: str) -> str:
-    """Validate a literal image tag supplied by a developer."""
+    """Validate the literal tag to pin in the umbrella."""
+    if tag == "":
+        raise CIError("Empty image tag: omit TAG for the local default, or specify the tag you built")
     if not isinstance(tag, str) or not OCI_TAG_RE.fullmatch(tag):
         raise CIError(f"Not a valid OCI image tag: {tag!r}")
     return tag
@@ -1659,22 +1656,17 @@ def image_plan(
 
 def candidate_values(
     root: Path,
-    channel: str,
-    commit: str,
+    tag: str,
     config_path: Path | None = None,
     services: Iterable[str] | None = None,
-    tag: str | None = None,
     registry: str | None = None,
 ) -> dict[str, Any]:
-    """Pin locked umbrella dependency images to a candidate tag.
+    """Pin locked umbrella dependency images to the supplied literal tag.
 
-    `services` limits the override to those components, leaving everything else
-    on its released tag, which is what a developer rebuilding one service wants.
-    `tag` replaces the computed channel tag with a literal one. `registry`
-    additionally repoints those images at another registry, since a tag pushed
-    somewhere other than Harbor is only reachable if the chart says so.
+    `services` limits the override to those components, leaving other values
+    unchanged. `registry` additionally repoints the selected images.
     """
-    image_tag = validate_image_tag(tag) if tag else candidate_image_tag(channel, commit)
+    image_tag = validate_image_tag(tag)
     grouped = component_images(root, config_path, registry)
     selected = _selected_components(grouped, services)
     locked = {dependency.name for dependency in exact_locked_dependencies(root / UMBRELLA_DIR)}
@@ -1719,6 +1711,113 @@ def deep_merge(base: dict[str, Any], overlay: dict[str, Any]) -> dict[str, Any]:
             else value
         )
     return merged
+
+
+def _app_version_released(local: str, released: str | None) -> bool:
+    """Return whether main has already published the image for local.
+
+    main only ever raises an appVersion, so one below main's was released
+    earlier on the way up.
+    """
+    if released is None:
+        return False
+    if local == released:
+        return True
+    try:
+        return SemVer.parse(local) < SemVer.parse(released)
+    except CIError:
+        return False
+
+
+def unreleased_images(
+    root: Path,
+    pinned: Iterable[str] | None = None,
+    release_ref: str = DEFAULT_RELEASE_REF,
+    config_path: Path | None = None,
+) -> list[tuple[dict[str, Any], str, str | None]]:
+    """List the umbrella's images that will pull a v<appVersion> nobody built.
+
+    An image left unpinned falls back to v<appVersion>, and those are only
+    built when main is pushed. Between merging an image change into develop
+    and releasing it, a local build of develop therefore points that chart at
+    an image that does not exist yet, and nothing says so until the cluster
+    reports ErrImagePull.
+
+    `pinned` names the components build-helx-chart pins to TAG; their tag
+    wins, so they are skipped. It also decides which local charts the build
+    packages: with nothing pinned it takes a local chart only when its version
+    equals the lock, and otherwise pulls the published chart, whose image was
+    released with it; with something pinned it is a local build, which takes
+    every local chart by name.
+
+    A tag already set in the umbrella's or the chart's own values.yaml is not
+    v<appVersion>, so it is not judged. Values files passed at install time are
+    not visible here.
+
+    Returns (image, local appVersion, released appVersion or None) per image.
+    """
+    grouped = component_images(root, config_path)
+    pinned_components = _selected_components(grouped, pinned) or set()
+    umbrella = root / UMBRELLA_DIR
+    locked = {
+        dependency.name: dependency.version
+        for dependency in exact_locked_dependencies(umbrella)
+    }
+    umbrella_values = read_yaml(umbrella / "values.yaml")
+    released = _ReleasedCharts(root, release_ref)
+    found: list[tuple[dict[str, Any], str, str | None]] = []
+    for component in sorted(grouped):
+        if component not in locked or component in pinned_components:
+            continue
+        for image in grouped[component]:
+            chart_dir = root / image["chart"]
+            label = relative_path(root, chart_file(chart_dir))
+            chart = read_yaml(chart_file(chart_dir))
+            if not pinned_components and metadata_value(chart, "version", label) != locked[component]:
+                continue
+            tag_path = image.get("tag_path", DEFAULT_TAG_PATH)
+            if values_at(umbrella_values.get(component), tag_path) or values_at(
+                read_yaml(chart_dir / "values.yaml"), tag_path
+            ):
+                continue
+            app_version = optional_metadata_value(chart, "appVersion", label)
+            if app_version is None:
+                continue
+            released_version = released.field(chart_dir, "appVersion")
+            if not _app_version_released(app_version, released_version):
+                found.append((image, app_version, released_version))
+    return found
+
+
+def unreleased_images_warning(
+    found: Sequence[tuple[dict[str, Any], str, str | None]], release_ref: str
+) -> str:
+    """Explain unreleased images and how to deploy without them."""
+    lines = [
+        "::warning::These images have not been released, so pods using them will "
+        "fail with ErrImagePull:"
+    ]
+    for image, app_version, released_version in found:
+        where = (
+            f"{release_ref} has appVersion {released_version}"
+            if released_version is not None
+            else f"not on {release_ref} yet"
+        )
+        lines.append(f"  {image['reference']}:v{app_version}  ({where})")
+    overrides = " ".join(
+        f"--set {image['component']}.{image.get('tag_path', DEFAULT_TAG_PATH)}"
+        "=develop-<short-sha>"
+        for image, _, _ in found
+    )
+    lines += [
+        "v* images are only built when main is pushed. Point them at an image that",
+        "exists, such as the develop-<short-sha> CI built for a develop commit:",
+        "  - add their services to SERVICES and build and push them under your TAG,",
+        "  - pin every service to develop: SERVICES=all TAG=develop-<short-sha>, or",
+        "  - override them when deploying:",
+        f'      HELM_FLAGS="{overrides}"',
+    ]
+    return "\n".join(lines)
 
 
 def release_decision(current: str, previous: str | None, force: bool = False) -> bool:
@@ -2082,8 +2181,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     image_selection.add_argument("--all", action="store_true", dest="all_images")
     image_selection.add_argument("--target")
     images.add_argument("--github-output", required=True)
-    images.add_argument("--channel")
-    images.add_argument("--commit")
+    images.add_argument("--develop-commit", help="tag every selected image with develop-<SHA7>")
 
     charts = commands.add_parser("chart-matrix")
     charts.add_argument("--github-output", required=True)
@@ -2117,7 +2215,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     info.add_argument("--force", action="store_true")
 
     version = commands.add_parser("candidate-version")
-    version.add_argument("--channel", required=True)
+    version.add_argument("--kind", choices=CANDIDATE_KINDS, default="develop")
     version.add_argument("--chart-dir", default=str(UMBRELLA_DIR))
     version.add_argument("--github-output")
 
@@ -2126,14 +2224,24 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     plan.add_argument("--registry", default="")
 
     overlay = commands.add_parser("candidate-values")
-    overlay.add_argument("--channel", required=True)
-    overlay.add_argument("--commit", required=True)
+    overlay.add_argument("--tag", required=True, help="literal image tag to pin")
     overlay.add_argument("--services", default="")
-    overlay.add_argument("--tag")
     overlay.add_argument("--registry", default="")
     overlay_destination = overlay.add_mutually_exclusive_group(required=True)
     overlay_destination.add_argument("--output")
     overlay_destination.add_argument("--merge-into")
+
+    unreleased = commands.add_parser(
+        "unreleased-images",
+        help="warn about umbrella images a local build leaves on a v<appVersion> "
+        "that main has not built yet; what it finds is a warning, not a failure",
+    )
+    unreleased.add_argument(
+        "--pinned",
+        default="",
+        help="services build-helx-chart pins to TAG; empty for a build that pins nothing",
+    )
+    unreleased.add_argument("--release-ref", default=DEFAULT_RELEASE_REF)
 
     lock = commands.add_parser("sync-lock")
     lock.add_argument("chart_dir", nargs="?")
@@ -2164,20 +2272,18 @@ def main(argv: Sequence[str] | None = None) -> int:
             )
             print("Version checks passed")
         elif args.command == "image-matrix":
-            if args.channel is not None and args.commit is None:
-                raise CIError("--channel requires --commit")
+            tag = develop_image_tag(args.develop_commit) if args.develop_commit is not None else None
             selected = image_matrix(
                 ROOT,
                 all_images=args.all_images,
                 target=args.target,
                 base=args.base,
-                channel=args.channel,
-                commit=args.commit,
+                image_tag=tag,
             )
-            write_github_outputs(
-                output_path(ROOT, args.github_output),
-                {"matrix": compact_json(selected or [empty_image()])},
-            )
+            outputs = {"matrix": compact_json(selected or [empty_image(tag or "")])}
+            if tag is not None:
+                outputs["image-tag"] = tag
+            write_github_outputs(output_path(ROOT, args.github_output), outputs)
         elif args.command == "chart-matrix":
             write_github_outputs(
                 output_path(ROOT, args.github_output),
@@ -2206,7 +2312,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             chart_dir = output_path(ROOT, args.chart_dir)
             data = read_yaml(chart_file(chart_dir))
             base = metadata_value(data, "version", str(chart_file(chart_dir)))
-            candidate = candidate_version(base, args.channel)
+            candidate = candidate_version(base, args.kind)
             if args.github_output:
                 write_github_outputs(
                     output_path(ROOT, args.github_output),
@@ -2233,10 +2339,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         elif args.command == "candidate-values":
             overlay = candidate_values(
                 ROOT,
-                args.channel,
-                args.commit,
+                args.tag,
                 services=args.services.split() or None,
-                tag=args.tag,
                 registry=args.registry or None,
             )
             destination = output_path(ROOT, args.merge_into or args.output)
@@ -2247,6 +2351,12 @@ def main(argv: Sequence[str] | None = None) -> int:
                 yaml.safe_dump(overlay, default_flow_style=False, sort_keys=True),
                 encoding="utf-8",
             )
+        elif args.command == "unreleased-images":
+            found = unreleased_images(
+                ROOT, args.pinned.split() or None, release_ref=args.release_ref
+            )
+            if found:
+                print(unreleased_images_warning(found, args.release_ref), file=sys.stderr)
         elif args.command == "sync-lock":
             if bool(args.chart_dir) == args.all_charts:
                 raise CIError("Choose either a chart directory or --all")

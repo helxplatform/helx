@@ -65,7 +65,7 @@ so the two do not build the same images twice.
 It performs these checks:
 
 1. install the pinned CI dependency from [`requirements-ci.txt`](requirements-ci.txt);
-2. run the focused tests for [`scripts/ci.py`](scripts/ci.py);
+2. run the post-push tests (`make ci-tests-all`, which includes the pre-push tests);
 3. validate every chart, lock, image definition, and ignore file, and check that
    each configured Dockerfile exists (details in
    [What validate-config checks](#what-validate-config-checks));
@@ -168,8 +168,8 @@ pull request into main at 4.7.0 -> releases 4.7.0
 
 Nothing implements those channels. The candidate tag is derived from the umbrella
 version, so raising it to 4.7.0 simply starts publishing `4.7.0-develop`. Older
-channels such as `4.6.3-develop` stop being written to and become abandoned; use
-`make candidate-version` to learn which one is current.
+versions such as `4.6.3-develop` stop receiving updates. `make candidate-version`
+predicts the name from your checkout, not from GHCR.
 
 Because develop always sits above the last release, `<version>-develop` is an
 honest preview of `<version>` and correctly sorts below it. Before the first `v*`
@@ -333,8 +333,8 @@ when asked.
 The exact-version local substitution is what allows a pull request to validate a
 new `helx-common` or service version before it exists in GHCR. It does not change
 committed dependency metadata and never substitutes a different local version.
-The one exception is the `develop` candidate channel, which matches local charts
-by name alone; see [Develop candidate channel](#develop-candidate-channel).
+The two image-pinned builds (the `develop` candidate and a local umbrella built
+with `SERVICES`) match local charts by name alone; see [Develop candidate channel](#develop-candidate-channel).
 If no exact local chart exists, validation authenticates to GHCR with the job
 `GITHUB_TOKEN` and pulls the version recorded in `Chart.lock`. `publish: false`
 prevents a push; it does not disable dependency resolution.
@@ -431,8 +431,11 @@ The tag is a SemVer prerelease, so it always sorts below the matching release an
 cannot be mistaken for one. It is deliberately **mutable**: each push overwrites
 it, and the immutability preflight is skipped for candidates only.
 
-Three things differ from a release build, all driven by `CHART_CHANNEL` and
-`CHART_CHANNEL_COMMIT` in [`scripts/helm-build-chart.sh`](scripts/helm-build-chart.sh):
+The `plan-images` job derives one `develop-<SHA7>` tag from the event SHA and
+emits it both in the image matrix and as the `image-tag` job output. Once the
+image jobs succeed, `publish-candidate` passes that literal tag to the chart
+action. The packager doesn't need a Git commit or a branch name. Three things
+differ from a release build in [`scripts/helm-build-chart.sh`](scripts/helm-build-chart.sh):
 
 1. local charts are matched by **name alone**, ignoring the locked version, so
    the archive describes the branch tree rather than what is already published;
@@ -452,12 +455,21 @@ Images for a candidate are immutable and pinned to the exact commit:
 containers.renci.org/helxplatform/<repository>:develop-<short-sha>
 ```
 
-Every image is rebuilt on every `develop` push, because the candidate pins one
-shared tag that must resolve for every dependency image. A mutable channel tag
+Every configured image is planned on every `develop` push; existing tags are
+reused on a rerun. The umbrella pins the managed images of its locked dependencies,
+not every third-party image a Pod might use. A mutable chart version
 paired with immutable image references is what keeps `IfNotPresent` from serving
 a stale layer.
 
-Its stable branch-protection result is `Develop channel gate`.
+To deploy the published candidate, use `make helm-deploy-from-ghcr`. To test
+unpublished chart edits against the same images, use `make build-helx-chart
+SERVICES=all TAG=develop-<short-sha>` with the tag from a successful run. This
+packages your checkout as `<version>-local` without publishing it. `SERVICES=all`
+pins the same images the candidate pins: every image the umbrella depends on.
+Both paths can use identical images; only the develop workflow publishes
+`<version>-develop`.
+
+The workflow's stable branch-protection result is `Develop channel gate`.
 
 ## Container images
 
@@ -594,6 +606,17 @@ chart. This is the intended way to represent services such as
 required.
 
 ## Local checks
+
+| Suite | Command | When it is required |
+|---|---|---|
+| Pre-push tests | `make ci-tests` | Before pushing, as part of `make pre-push`. |
+| Post-push tests | `make ci-tests-all` | In the self-test job of all three CI workflows. CI reruns the pre-push tests, then runs the additional checks. |
+
+When adding a test, ask **“Should this block a local push?”** If yes, put it in
+`scripts/test_*.py`; otherwise use `scripts/integration_*.py`. These are Make's
+discovery patterns, not requirements about how a test is implemented. To run
+the post-push suite locally, put Helm on `PATH` (CI uses 3.18.6). No registry
+or cluster is needed.
 
 Install the one Python dependency and run focused checks:
 

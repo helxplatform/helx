@@ -106,12 +106,17 @@ pod-reaper:
       max_duration: 3h
       require_label_values: blackbalsam,cloud-top,dicom-cloudtop,dicom-gh,filebrowser,gsforge,imagej,jupyter-datascience-db,jupyter-ds,jupyter-education,jupyter-helx-notebook,jupyter-helx-db-notebook,jupyter-lab,jupyter-minimal-notebook,napari,octave,pgadmin,rstudio-server,scout,webtop,webtop-image-apps,webtop-octave,webtop-pgadmin,vscode,biome
 resty:
-  # The TLS Secret named here must exist before install: resty mounts it, so
-  # its pod cannot start without it. cert-manager cannot issue it on AKS, whose
-  # HTTPS-only Ingress policy denies the solver Ingress HTTP-01 needs (it has
-  # no spec.tls), so no cluster-issuer annotation is set below. Create the
-  # Secret out of band, or add the annotation per environment only with an
-  # issuer that uses DNS-01.
+  # resty mounts the TLS Secret named here, so its pod cannot start until the
+  # Secret exists. cert-manager creates and renews it when the environment adds
+  # `cert-manager.io/cluster-issuer: letsencrypt` to ingress.annotations (see
+  # envs/ai-sb-test). That's not set here because it depends on the cluster.
+  # The letsencrypt issuer depends on the HTTP-01 challenge, which Azure's
+  # HTTPS-only Ingress policy usually rejects, but some clusters (like
+  # ai-sandbox) have that restriction in dryrun mode, so it logs violations
+  # but doesn't block them. Check with `kubectl get k8sazurev1ingresshttpsonly`:
+  # every row must say dryrun. If any says deny, use an issuer with DNS-01, or
+  # create the Secret by hand and renew it by hand, since the letsencrypt issuer
+  # won't.
   SSL:
     nginxTLSSecret: # CHANGEME
   enabled: true

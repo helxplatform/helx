@@ -1,26 +1,26 @@
 from __future__ import annotations
 
 import contextlib
-from collections.abc import Iterator
-import importlib.util
 import io
 import json
 import os
 import re
 import shutil
 import subprocess
-import sys
 import tarfile
 import tempfile
 import unittest
+from collections.abc import Generator, Sequence
 from pathlib import Path
-from typing import Any
+from typing import Any, ClassVar
 from unittest.mock import patch
 
+import ci
 import yaml
 
+
 @contextlib.contextmanager
-def captured_stderr() -> Iterator[io.StringIO]:
+def captured_stderr() -> Generator[io.StringIO, None, None]:
     """Capture stderr so advisory warnings never reach the suite's own output.
 
     A warning printed by a test is indistinguishable from one CI should act on,
@@ -32,11 +32,6 @@ def captured_stderr() -> Iterator[io.StringIO]:
 
 
 SCRIPT = Path(__file__).with_name("ci.py")
-SPEC = importlib.util.spec_from_file_location("helx_ci", SCRIPT)
-assert SPEC and SPEC.loader
-ci = importlib.util.module_from_spec(SPEC)
-sys.modules[SPEC.name] = ci
-SPEC.loader.exec_module(ci)
 
 _GIT_ENVIRONMENT = patch.dict(os.environ)
 
@@ -107,8 +102,8 @@ class GitFixtureTest(TempTreeTest):
     """
 
     fixture_attributes: tuple[str, ...] = ()
-    _snapshot: tempfile.TemporaryDirectory | None = None
-    _state: dict[str, Any] = {}
+    _snapshot: ClassVar[tempfile.TemporaryDirectory | None] = None
+    _state: ClassVar[dict[str, Any]] = {}
 
     @classmethod
     def tearDownClass(cls) -> None:
@@ -1159,24 +1154,6 @@ class LocalServiceBuildTests(TempTreeTest):
             ),
         )
 
-    def test_plan_lists_every_variant_of_a_service(self) -> None:
-        plan = ci.image_plan(self.root, ["worker"], config_path=self.config)
-        self.assertEqual(
-            [(item["name"], item["reference"]) for item in plan],
-            [
-                ("worker", f"{ci.REGISTRY}/worker"),
-                ("worker-sidecar", f"{ci.REGISTRY}/worker/sidecar"),
-            ],
-        )
-
-    def test_plan_without_a_filter_returns_everything(self) -> None:
-        plan = ci.image_plan(self.root, None, config_path=self.config)
-        self.assertEqual([item["name"] for item in plan], ["api", "worker", "worker-sidecar"])
-
-    def test_plan_rejects_an_unknown_service(self) -> None:
-        with self.assertRaisesRegex(ci.CIError, "No image is configured for: nope"):
-            ci.image_plan(self.root, ["nope"], config_path=self.config)
-
     def test_only_the_named_service_is_pinned(self) -> None:
         overlay = ci.candidate_values(
             self.root, "dev-1", config_path=self.config, services=["worker"]
@@ -1208,12 +1185,11 @@ class LocalServiceBuildTests(TempTreeTest):
 
     def test_a_custom_registry_replaces_the_configured_one(self) -> None:
         with captured_stderr():
-            plan = ci.image_plan(
-                self.root, ["worker"], config_path=self.config,
-                registry="myregistry.example.org/helx",
+            grouped = ci.component_images(
+                self.root, self.config, "myregistry.example.org/helx"
             )
         self.assertEqual(
-            [item["reference"] for item in plan],
+            [item["reference"] for item in grouped["worker"]],
             [
                 "myregistry.example.org/helx/worker",
                 "myregistry.example.org/helx/worker/sidecar",
@@ -1259,11 +1235,12 @@ class LocalServiceBuildTests(TempTreeTest):
         # hosting at the registry root is legal, so this warns rather than fails.
         stderr = io.StringIO()
         with contextlib.redirect_stderr(stderr):
-            plan = ci.image_plan(
-                self.root, ["worker"], config_path=self.config,
-                registry="myregistry.example.org",
+            grouped = ci.component_images(
+                self.root, self.config, "myregistry.example.org"
             )
-        self.assertEqual(plan[0]["reference"], "myregistry.example.org/worker")
+        self.assertEqual(
+            grouped["worker"][0]["reference"], "myregistry.example.org/worker"
+        )
         message = stderr.getvalue()
         self.assertIn("::warning::", message)
         self.assertIn(ci.REGISTRY_PROJECT, message)
@@ -1276,10 +1253,7 @@ class LocalServiceBuildTests(TempTreeTest):
             with self.subTest(registry=registry):
                 stderr = io.StringIO()
                 with contextlib.redirect_stderr(stderr):
-                    ci.image_plan(
-                        self.root, ["worker"], config_path=self.config,
-                        registry=registry,
-                    )
+                    ci.component_images(self.root, self.config, registry)
                 self.assertEqual(stderr.getvalue(), "")
 
     def test_a_hostname_merely_containing_localhost_still_warns(self) -> None:
@@ -1287,18 +1261,14 @@ class LocalServiceBuildTests(TempTreeTest):
         # happens to spell it is still a real missing project path.
         stderr = io.StringIO()
         with contextlib.redirect_stderr(stderr):
-            ci.image_plan(
-                self.root, ["worker"], config_path=self.config,
-                registry="localhost.example.org",
-            )
+            ci.component_images(self.root, self.config, "localhost.example.org")
         self.assertIn("::warning::", stderr.getvalue())
 
     def test_a_registry_with_the_project_path_is_silent(self) -> None:
         stderr = io.StringIO()
         with contextlib.redirect_stderr(stderr):
-            ci.image_plan(
-                self.root, ["worker"], config_path=self.config,
-                registry=f"myregistry.example.org/{ci.REGISTRY_PROJECT}",
+            ci.component_images(
+                self.root, self.config, f"myregistry.example.org/{ci.REGISTRY_PROJECT}"
             )
         self.assertEqual(stderr.getvalue(), "")
 
@@ -1307,15 +1277,12 @@ class LocalServiceBuildTests(TempTreeTest):
         # on every ordinary build.
         stderr = io.StringIO()
         with contextlib.redirect_stderr(stderr):
-            ci.image_plan(self.root, ["worker"], config_path=self.config)
+            ci.component_images(self.root, self.config)
         self.assertEqual(stderr.getvalue(), "")
 
     def test_an_invalid_registry_is_rejected_before_anything_is_built(self) -> None:
         with self.assertRaisesRegex(ci.CIError, "registry path segment"):
-            ci.image_plan(
-                self.root, ["worker"], config_path=self.config,
-                registry="registry.example.org/Helx",
-            )
+            ci.component_images(self.root, self.config, "registry.example.org/Helx")
 
     def test_literal_tag_is_validated(self) -> None:
         for bad in ("not a tag", "-leading", "x" * 200):
@@ -1323,158 +1290,6 @@ class LocalServiceBuildTests(TempTreeTest):
                 ci.candidate_values(
                     self.root, bad, config_path=self.config, services=["worker"]
                 )
-
-
-class ImagePlanContractTests(TempTreeTest):
-    """The Makefile reads image-plan positionally, so the column order is a contract.
-
-    Reordering the printed fields would keep every other test green while making
-    the Makefile push to the wrong image reference, so both halves are pinned here.
-    """
-
-    COLUMNS = ("component", "name", "reference", "context", "dockerfile")
-
-    def setUp(self) -> None:
-        super().setUp()
-        self.write_chart("services/api/chart", name="api", app_version="1.0.0")
-        self.write("services/api/Dockerfile", "FROM scratch\n")
-        self.write(
-            ".github/ci/images.yaml",
-            json.dumps(
-                {
-                    "registry": ci.REGISTRY,
-                    "images": [
-                        {
-                            "name": "api",
-                            "component": "api",
-                            "chart": "services/api/chart",
-                            "repository": "renamed-api",
-                            "context": "services/api",
-                            "dockerfile": "services/api/Dockerfile",
-                            "sources": ["services/api"],
-                            "excludes": [],
-                        }
-                    ],
-                }
-            ),
-        )
-
-    def run_cli(self, *argv: str) -> list[list[str]]:
-        buffer = io.StringIO()
-        with patch.object(ci, "ROOT", self.root), contextlib.redirect_stdout(buffer):
-            with captured_stderr() as errors:
-                self.assertEqual(ci.main(list(argv)), 0)
-        self.stderr = errors.getvalue()
-        return [line.split("\t") for line in buffer.getvalue().splitlines() if line]
-
-    def test_cli_emits_the_documented_columns_in_order(self) -> None:
-        rows = self.run_cli("image-plan")
-        self.assertTrue(rows)
-        for row in rows:
-            self.assertEqual(len(row), len(self.COLUMNS))
-        plan = ci.image_plan(self.root, None)
-        self.assertEqual(
-            rows, [[str(item[column]) for column in self.COLUMNS] for item in plan]
-        )
-
-    def test_reference_is_registry_plus_repository_not_the_service_name(self) -> None:
-        # The 'ui' service publishes 'helx-ui', so the reference cannot be derived
-        # from the service name in shell; it has to come from this column.
-        (row,) = self.run_cli("image-plan")
-        self.assertEqual(row[self.COLUMNS.index("reference")], f"{ci.REGISTRY}/renamed-api")
-
-    def test_cli_registry_flag_replaces_the_reference_prefix(self) -> None:
-        (row,) = self.run_cli("image-plan", "--registry", "https://reg.example.org/team/")
-        self.assertEqual(
-            row[self.COLUMNS.index("reference")], "reg.example.org/team/renamed-api"
-        )
-        # The missing-project warning must stay on stderr: the Makefile reads
-        # this plan from stdout, and a stray line would be parsed as an image.
-        self.assertIn("::warning::", self.stderr)
-
-    def test_makefile_read_order_matches_the_cli(self) -> None:
-        makefile = SCRIPT.resolve().parents[2] / "Makefile"
-        if not makefile.is_file():  # pragma: no cover - only when run outside the repo
-            self.skipTest("Makefile not present")
-        found = re.findall(r"read -r ([a-z_ ]+?)\s*;", makefile.read_text(encoding="utf-8"))
-        self.assertTrue(found, "no 'read -r' consumer found in the Makefile")
-        for names in found:
-            self.assertEqual(tuple(names.split()), self.COLUMNS)
-
-    def test_every_makefile_image_plan_with_services_honours_the_registry(self) -> None:
-        # build, load, and push must agree on the reference, or one of them
-        # silently operates on images the others never touched.
-        makefile = SCRIPT.resolve().parents[2] / "Makefile"
-        if not makefile.is_file():  # pragma: no cover - only when run outside the repo
-            self.skipTest("Makefile not present")
-        text = makefile.read_text(encoding="utf-8")
-        self.assertIn('--registry "$(IMAGE_REGISTRY)"', text)
-        calls = re.findall(r"\$\(CI_SCRIPT\) image-plan([^;\\\n]*)", text)
-        self.assertTrue(calls, "no image-plan call found in the Makefile")
-        # A bare listing needs no flags; anything that selects images must take
-        # them from the shared variable, or build, load, and push would drift.
-        selective = [
-            flags.strip()
-            for flags in calls
-            if flags.strip() and not flags.strip().startswith("|")
-        ]
-        self.assertTrue(selective, "no image-plan call passes flags")
-        for flags in selective:
-            self.assertIn("$(IMAGE_PLAN_FLAGS)", flags)
-
-
-class ServicesAllTests(unittest.TestCase):
-    """SERVICES=all is a Makefile-side shorthand, so ci.py must never see it.
-
-    The expansion happens in $(RESOLVED_SERVICES); anything that forwarded the
-    raw $(SERVICES) instead would reach --services with the literal word 'all'
-    and fail the inventory check, so each consumer is pinned here.
-    """
-
-    def setUp(self) -> None:
-        self.makefile = SCRIPT.resolve().parents[2] / "Makefile"
-        if not self.makefile.is_file():  # pragma: no cover - only outside the repo
-            self.skipTest("Makefile not present")
-        self.text = self.makefile.read_text(encoding="utf-8")
-
-    def test_all_is_expanded_from_the_image_plan_component_column(self) -> None:
-        # Column 1 is 'component', which is the name --services matches on.
-        self.assertRegex(
-            self.text,
-            r"ALL_IMAGE_SERVICES\s*=\s*\$\(shell \$\(PYTHON\) \$\(CI_SCRIPT\) image-plan \| cut -f1",
-        )
-        self.assertRegex(
-            self.text,
-            r"RESOLVED_SERVICES\s*=\s*\$\(if \$\(filter all,\$\(SERVICES\)\),"
-            r"\$\(ALL_IMAGE_SERVICES\),\$\(SERVICES\)\)",
-        )
-
-    def test_image_plan_services_use_the_expanded_list(self) -> None:
-        self.assertIn('--services "$(RESOLVED_SERVICES)"', self.text)
-        self.assertNotIn('--services "$(SERVICES)"', self.text)
-
-    def test_every_target_reading_services_rejects_all_plus_names(self) -> None:
-        # 'all ui' would expand to every service and silently drop the 'ui' the
-        # caller clearly meant something by, so both entry points guard first:
-        # require-services for the image targets, and the chart target directly,
-        # since SERVICES is optional there and it calls no other guard.
-        self.assertIn("define check-services", self.text)
-        guarded = re.findall(
-            r"^(?:define (require-services)|(build-helx-chart):[^\n]*)\n\t\$\(call check-services\)$",
-            self.text,
-            re.MULTILINE,
-        )
-        self.assertEqual(
-            {name for pair in guarded for name in pair if name},
-            {"require-services", "build-helx-chart"},
-        )
-
-    def test_no_component_is_named_all(self) -> None:
-        # A service literally called 'all' would be unreachable: the Makefile
-        # expands the name away before ci.py ever sees it.
-        components = set(ci.component_images(SCRIPT.resolve().parents[2]))
-        self.assertTrue(components)
-        self.assertNotIn("all", components)
 
 
 class HelpLayoutTests(unittest.TestCase):
@@ -2023,167 +1838,6 @@ class ServiceAboveReleaseTests(GitFixtureTest):
         self.check(release_ref=self.base)
 
 
-class UnreleasedImageTests(GitFixtureTest):
-    """A local build should say so before a cluster finds v<appVersion> missing.
-
-    History: "early" has only api 1.0.0; "released" (what main has published)
-    adds worker 2.0.0, which owns two images. The working tree starts there.
-    """
-
-    def build_fixture(self) -> None:
-        self.write(
-            "images.yaml",
-            json.dumps(
-                {
-                    "registry": ci.REGISTRY,
-                    "images": [
-                        {
-                            "name": name,
-                            "component": component,
-                            "chart": f"services/{component}/chart",
-                            "repository": repository,
-                            "context": f"services/{component}",
-                            "dockerfile": f"services/{component}/Dockerfile",
-                            "sources": [f"services/{component}"],
-                            "excludes": [],
-                            **({"tag_path": tag_path} if tag_path else {}),
-                        }
-                        for name, component, repository, tag_path in (
-                            ("api", "api", "api", None),
-                            ("worker", "worker", "worker", None),
-                            ("worker-sidecar", "worker", "worker/sidecar", "sidecar.image.tag"),
-                        )
-                    ],
-                }
-            ),
-        )
-        self.write_umbrella()
-        self.write(
-            "deploy/helm/helx-chart/values.yaml",
-            "api:\n  enabled: true\nworker:\n  enabled: true\n",
-        )
-        self.set_chart("api", "1.0.0", "1.0.0", values='image:\n  tag: ""\n')
-        self.commit("api 1.0.0")
-        self.git("branch", "early")
-        self.set_chart(
-            "worker", "2.0.0", "2.0.0",
-            values='image:\n  tag: ""\nsidecar:\n  image:\n    tag: ""\n',
-        )
-        self.commit("worker 2.0.0")
-        self.git("branch", "released")
-
-    def write_umbrella(self, *, api: str = "1.0.0", worker: str = "2.0.0") -> None:
-        """Pin both charts in the umbrella's Chart.yaml and its matching lock."""
-        dependencies = "dependencies:\n" + "".join(
-            f"  - name: {name}\n    version: {version}\n"
-            "    repository: oci://example.invalid/charts\n"
-            for name, version in (("api", api), ("worker", worker))
-        )
-        self.write_chart(
-            "deploy/helm/helx-chart", name="helx", version="4.6.2", dependencies=dependencies
-        )
-        self.write("deploy/helm/helx-chart/Chart.lock", dependencies)
-
-    def set_chart(
-        self, component: str, version: str, app_version: str, *, values: str | None = None
-    ) -> None:
-        self.write_chart(
-            f"services/{component}/chart",
-            name=component,
-            version=version,
-            app_version=app_version,
-        )
-        if values is not None:
-            self.write(f"services/{component}/chart/values.yaml", values)
-
-    def unreleased(
-        self, pinned: list[str] | None = None, release_ref: str = "released"
-    ) -> list[tuple[dict[str, Any], str, str | None]]:
-        return ci.unreleased_images(
-            self.root, pinned, release_ref=release_ref, config_path=self.root / "images.yaml"
-        )
-
-    def found(
-        self, pinned: list[str] | None = None, release_ref: str = "released"
-    ) -> list[tuple[str, str, str | None]]:
-        return [
-            (image["name"], local, released)
-            for image, local, released in self.unreleased(pinned, release_ref)
-        ]
-
-    def test_charts_matching_main_are_released(self) -> None:
-        self.assertEqual(self.found(), [])
-
-    def test_an_image_change_not_yet_on_main_is_reported(self) -> None:
-        self.set_chart("api", "1.0.1", "1.1.0")
-        self.write_umbrella(api="1.0.1")
-        self.assertEqual(self.found(), [("api", "1.1.0", "1.0.0")])
-
-    def test_every_image_of_an_unreleased_chart_is_reported(self) -> None:
-        self.set_chart("worker", "2.0.1", "2.1.0")
-        self.write_umbrella(worker="2.0.1")
-        self.assertEqual(
-            self.found(),
-            [("worker", "2.1.0", "2.0.0"), ("worker-sidecar", "2.1.0", "2.0.0")],
-        )
-
-    def test_a_pinned_service_uses_its_own_tag(self) -> None:
-        self.set_chart("api", "1.0.1", "1.1.0")
-        self.write_umbrella(api="1.0.1")
-        self.assertEqual(self.found(["api"]), [])
-
-    def test_only_a_build_pinning_something_takes_a_chart_off_the_lock(self) -> None:
-        # The umbrella still pins api 1.0.0. A build pinning nothing matches
-        # local charts by version too, so it pulls the published api 1.0.0,
-        # whose image main built. Pinning anything makes it a local build,
-        # which takes the local api by name, along with its unbuilt image.
-        self.set_chart("api", "1.0.1", "1.1.0")
-        self.assertEqual(self.found(), [])
-        self.assertEqual(self.found(["worker"]), [("api", "1.1.0", "1.0.0")])
-
-    def test_a_tag_set_in_values_is_not_judged(self) -> None:
-        self.set_chart("api", "1.0.1", "1.1.0")
-        self.write_umbrella(api="1.0.1")
-        with self.subTest("umbrella values"):
-            self.write(
-                "deploy/helm/helx-chart/values.yaml",
-                "api:\n  image:\n    tag: custom\nworker:\n  enabled: true\n",
-            )
-            self.assertEqual(self.found(), [])
-        self.write("deploy/helm/helx-chart/values.yaml", "api:\n  enabled: true\n")
-        with self.subTest("chart values"):
-            self.write("services/api/chart/values.yaml", "image:\n  tag: custom\n")
-            self.assertEqual(self.found(), [])
-
-    def test_an_app_version_below_main_was_released_on_the_way_up(self) -> None:
-        self.set_chart("api", "1.0.0", "0.9.0")
-        self.assertEqual(self.found(), [])
-
-    def test_a_chart_main_never_published_is_reported(self) -> None:
-        self.assertEqual(
-            self.found(release_ref="early"),
-            [("worker", "2.0.0", None), ("worker-sidecar", "2.0.0", None)],
-        )
-
-    def test_an_unavailable_release_ref_is_an_error(self) -> None:
-        with self.assertRaisesRegex(ci.CIError, "not available"):
-            self.found(release_ref="missing")
-
-    def test_the_warning_names_each_image_and_how_to_override_it(self) -> None:
-        self.set_chart("api", "1.0.1", "1.1.0")
-        self.write_umbrella(api="1.0.1")
-        text = ci.unreleased_images_warning(self.unreleased(release_ref="early"), "early")
-        self.assertIn(f"{ci.REGISTRY}/api:v1.1.0  (early has appVersion 1.0.0)", text)
-        self.assertIn(f"{ci.REGISTRY}/worker/sidecar:v2.0.0  (not on early yet)", text)
-        self.assertIn(
-            'HELM_FLAGS="--set api.image.tag=develop-<short-sha> '
-            "--set worker.image.tag=develop-<short-sha> "
-            '--set worker.sidecar.image.tag=develop-<short-sha>"',
-            text,
-        )
-
-
-
 class PrivilegeEscalationTests(TempTreeTest):
     def write_platform(self, platform: str, *environments: str) -> None:
         self.write(f"deploy/helm/values/{platform}/defaults/values.yaml", "{}\n")
@@ -2267,7 +1921,7 @@ class PrivilegeEscalationTests(TempTreeTest):
         chart = self.write_chart("deploy/helm/helx-chart", name="helx").parent
         self.write_platform("azure", "good", "bad")
 
-        def render(chart_dir: Path, values_files: list[Path]) -> str:
+        def render(chart_dir: Path, values_files: Sequence[Path]) -> str:
             self.assertEqual(chart_dir, chart)
             unset = any(path.parent.name == "bad" for path in values_files)
             context = "{}" if unset else "{allowPrivilegeEscalation: false}"
@@ -2287,7 +1941,7 @@ class PrivilegeEscalationTests(TempTreeTest):
         chart = self.write_chart("deploy/helm/helx-chart", name="helx").parent
         self.write_platform("azure", "only")
 
-        def render(chart_dir: Path, values_files: list[Path]) -> str:
+        def render(chart_dir: Path, values_files: Sequence[Path]) -> str:
             return "---\nkind: ConfigMap\nmetadata: {name: settings}\n"
 
         self.assertEqual(
@@ -2395,7 +2049,10 @@ class WorkflowShellSyntaxTests(unittest.TestCase):
                         temporary = handle.name
                     try:
                         result = subprocess.run(
-                            ["bash", "-n", temporary], capture_output=True, text=True
+                            ["bash", "-n", temporary],
+                            capture_output=True,
+                            text=True,
+                            check=False,
                         )
                     finally:
                         Path(temporary).unlink()

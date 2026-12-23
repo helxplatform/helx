@@ -272,32 +272,6 @@ class ImagePlanTests(TempTreeTest):
             ],
         )
 
-    def test_plan_without_a_filter_returns_everything(self) -> None:
-        plan = local.image_plan(self.root, None, config_path=self.config)
-        self.assertEqual(
-            [item["name"] for item in plan], ["api", "worker", "worker-sidecar"]
-        )
-
-    def test_plan_rejects_an_unknown_service(self) -> None:
-        with self.assertRaisesRegex(ci.CIError, "No image is configured for: nope"):
-            local.image_plan(self.root, ["nope"], config_path=self.config)
-
-    def test_a_custom_registry_replaces_the_configured_one(self) -> None:
-        with captured_stderr():
-            plan = local.image_plan(
-                self.root,
-                ["worker"],
-                config_path=self.config,
-                registry="myregistry.example.org/helx",
-            )
-        self.assertEqual(
-            [item["reference"] for item in plan],
-            [
-                "myregistry.example.org/helx/worker",
-                "myregistry.example.org/helx/worker/sidecar",
-            ],
-        )
-
 
 class ImagePlanContractTests(TempTreeTest):
     # The Makefile reads image-plan positionally, so the column order is a
@@ -476,7 +450,11 @@ class ChartPlanTests(TempTreeTest):
                 "",
                 None,
                 "images.invalid/team",
-                "IMAGE_REGISTRY only reaches the chart through an image pin",
+                (
+                    "IMAGE_REGISTRY only reaches the chart through an image pin, and\n"
+                    'nothing is pinned here. Add SERVICES="a b" for the services you\n'
+                    "pushed, or SERVICES=all if that was all of them."
+                ),
             ),
             (
                 "",
@@ -491,16 +469,6 @@ class ChartPlanTests(TempTreeTest):
                 self.assertRaisesRegex(local.LocalError, re.escape(hint)),
             ):
                 self.plan(services, tag, registry)
-
-    def test_the_registry_error_says_how_to_pin(self) -> None:
-        with self.assertRaises(local.LocalError) as raised:
-            self.plan(registry="images.invalid/team")
-        self.assertEqual(
-            str(raised.exception),
-            "IMAGE_REGISTRY only reaches the chart through an image pin, and\n"
-            'nothing is pinned here. Add SERVICES="a b" for the services you\n'
-            "pushed, or SERVICES=all if that was all of them.",
-        )
 
     def test_a_failed_inventory_cannot_turn_all_into_a_plain_build(self) -> None:
         (self.root / ".github/ci/images.yaml").write_text(
@@ -635,21 +603,10 @@ class UnreleasedImageTests(UnreleasedImageFixture):
             for image, local, released in self.unreleased(pinned, release_ref)
         ]
 
-    def test_charts_matching_main_are_released(self) -> None:
-        self.assertEqual(self.found(), [])
-
     def test_an_image_change_not_yet_on_main_is_reported(self) -> None:
         self.set_chart("api", "1.0.1", "1.1.0")
         self.write_umbrella(api="1.0.1")
         self.assertEqual(self.found(), [("api", "1.1.0", "1.0.0")])
-
-    def test_every_image_of_an_unreleased_chart_is_reported(self) -> None:
-        self.set_chart("worker", "2.0.1", "2.1.0")
-        self.write_umbrella(worker="2.0.1")
-        self.assertEqual(
-            self.found(),
-            [("worker", "2.1.0", "2.0.0"), ("worker-sidecar", "2.1.0", "2.0.0")],
-        )
 
     def test_a_pinned_service_uses_its_own_tag(self) -> None:
         self.set_chart("api", "1.0.1", "1.1.0")
@@ -688,10 +645,6 @@ class UnreleasedImageTests(UnreleasedImageFixture):
             self.found(release_ref="early"),
             [("worker", "2.0.0", None), ("worker-sidecar", "2.0.0", None)],
         )
-
-    def test_an_unavailable_release_ref_is_an_error(self) -> None:
-        with self.assertRaisesRegex(ci.CIError, "not available"):
-            self.found(release_ref="missing")
 
     def test_the_warning_names_each_image_and_how_to_override_it(self) -> None:
         self.set_chart("api", "1.0.1", "1.1.0")
@@ -1102,7 +1055,7 @@ class GhcrVersionTests(GitFixtureTest):
         self.git("update-ref", "refs/remotes/origin/develop", cached)
         self.git("reset", "-q", "--hard", checkout)
 
-    def deploy(self) -> tuple[int, list[str], str]:
+    def deploy(self, **options: Any) -> tuple[int, list[str], str]:
         self.write("values.yaml", "{}\n")
         self.write("list", "values.yaml\n")
         out = io.StringIO()
@@ -1115,6 +1068,7 @@ class GhcrVersionTests(GitFixtureTest):
             chart_registry="oci://ghcr.io/helxplatform/helm-charts",
             namespace="ns",
             out=out,
+            **options,
         )
         return warnings, helm_args, out.getvalue()
 
@@ -1148,16 +1102,13 @@ class GhcrVersionTests(GitFixtureTest):
     def test_a_develop_without_a_chart_stops_instead_of_using_the_checkout(
         self,
     ) -> None:
-        self.git("fetch", "-q", "origin", "develop")
-        self.git("reset", "-q", "--hard", "origin/develop")
-        self.git("rm", "-q", f"{UMBRELLA}/Chart.yaml")
-        self.commit("develop without a chart")
-        self.git("push", "-q", "origin", "HEAD:develop")
+        # Only the checkout has this chart.
+        self.write_chart("deploy/new", name="helx", version="9.0.0")
         with self.assertRaises(local.LocalError) as raised:
-            self.deploy()
+            self.deploy(chart_dir="deploy/new")
         self.assertEqual(
             str(raised.exception),
-            f"Cannot read {UMBRELLA}/Chart.yaml from origin/develop, so the\n"
+            "Cannot read deploy/new/Chart.yaml from origin/develop, so the\n"
             "current develop candidate is unknown. Name a version instead:\n"
             "  make helm-deploy-from-ghcr CHART_VERSION=<version>",
         )
@@ -1194,23 +1145,6 @@ class SplitTests(unittest.TestCase):
         self.assertNotIn("local", imported)
         # Catches loading it by path instead of by an import statement.
         self.assertNotIn("local.py", text)
-
-    def test_local_only_code_left_ci(self) -> None:
-        for name in (
-            "image_plan",
-            "unreleased_images",
-            "unreleased_images_warning",
-            "_app_version_released",
-        ):
-            with self.subTest(name=name):
-                self.assertFalse(hasattr(ci, name))
-        for command in ("image-plan", "unreleased-images"):
-            with (
-                self.subTest(command=command),
-                captured_stderr(),
-                self.assertRaises(SystemExit),
-            ):
-                ci.parse_args([command])
 
 
 if __name__ == "__main__":

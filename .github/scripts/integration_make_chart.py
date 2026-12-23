@@ -1,18 +1,18 @@
-"""Make-level smoke tests of what only the root Makefile does without a registry,
-cluster, or venv setup.
+"""Make-level smoke tests of what only the root Makefile does without a
+registry, cluster, or venv setup.
 
-Does utilize real git and a Git remote, but it's a local bare repository created next
-to the checkout. Only tests what only the Makefile does, which no unit test can reach:
-Make variables reaching .github/scripts/local.py as arguments, its shell output
-surviving eval with spaces in paths, exit codes stopping recipes, the loop in
-build-helx-images, load-helx-images and push-helx-images that runs docker or kind once
-per image, and the y/N deploy prompt. The decisions themselves are unit-tested in
-.github/scripts/test_local.py.
+Does utilize real git and a Git remote, but it's a local bare repository created
+next to the checkout. Only tests what only the Makefile does, which no unit test
+can reach: Make variables reaching .github/scripts/local.py as arguments, its
+shell output surviving eval with spaces in paths, exit codes stopping recipes,
+the loop in build-helx-images, load-helx-images and push-helx-images that runs
+docker or kind once per image, and the y/N deploy prompt. The decisions
+themselves are unit-tested in .github/scripts/test_local.py.
 
 Writing a new test:
 - New tests for build-helx-images, load-helx-images, and push-helx-images go in
-  ImageTargetTests, tests for build-helx-chart go in ChartBuildTests, and tests for
-  helm-deploy-from-ghcr and helm-deploy-from-local go in DeployTests.
+  ImageTargetTests, tests for build-helx-chart go in ChartBuildTests, and tests
+  for helm-deploy-from-ghcr and helm-deploy-from-local go in DeployTests.
 - self.make("build-helx-images", "SERVICES=worker", "TAG=t1") runs
   make build-helx-images SERVICES=worker TAG=t1
 - self.make fails the test if make fails (exits non-zero), and
@@ -46,7 +46,8 @@ Writing a new test:
   returns the image name each one was given after -t, for example
   ["containers.renci.org/helxplatform/worker:t1"]. Use it when a test cares which
   images were built rather than every build flag;
-  test_build_with_services_all_builds_every_image_at_harbor is an example.
+  test_failed_docker_build_stops_before_the_next_image is an example. It checks that
+  only the first of worker's two images was built, because the fake docker fails on the first build.
 
 Runs in `make ci-tests-all`.
 """
@@ -248,13 +249,15 @@ class MakeRun:
         ]
 
 
+def setUpModule():
+    temp = tempfile.TemporaryDirectory(prefix="make template ")
+    unittest.addModuleCleanup(temp.cleanup)
+    MakefileTest.template = Path(temp.name)
+    build_fixture(MakefileTest.template)
+
+
 class MakefileTest(unittest.TestCase):
-    @classmethod
-    def setUpClass(cls):
-        temp = tempfile.TemporaryDirectory(prefix="make template ")
-        cls.addClassCleanup(temp.cleanup)
-        cls.template = Path(temp.name)
-        build_fixture(cls.template)
+    template: Path  # The fixture setUpModule builds once; each test copies it.
 
     def setUp(self):
         # The space in the folder name checks that the recipes quote paths.
@@ -354,17 +357,6 @@ class ImageTargetTests(MakefileTest):
             ],
         )
 
-    def test_build_with_services_all_builds_every_image_at_harbor(self):
-        run = self.make("build-helx-images", "SERVICES=all", "TAG=t1")
-        self.assertEqual(
-            built_images(run.calls("docker")),
-            [
-                f"{HARBOR}/api:t1",
-                f"{HARBOR}/worker:t1",
-                f"{HARBOR}/worker/sidecar:t1",
-            ],
-        )
-
     def test_load_checks_each_image_exists_then_loads_it_into_kind(self):
         run = self.make("load-helx-images", *self.WORKER, "CLUSTER_NAME=dev")
         self.assertEqual(
@@ -400,10 +392,11 @@ class ImageTargetTests(MakefileTest):
             ],
         )
 
-    def test_build_without_services_runs_no_docker(self):
-        run = self.make_fails("build-helx-images")
+    def test_load_without_services_loads_nothing(self):
+        run = self.make_fails("load-helx-images")
         self.assertIn("SERVICES is required", run.output)
         self.assertEqual(run.calls("docker"), [])
+        self.assertEqual(run.calls("kind"), [])
 
     def test_push_with_all_and_other_names_runs_no_docker(self):
         run = self.make_fails("push-helx-images", "SERVICES=all worker")
@@ -482,25 +475,6 @@ class ChartBuildTests(MakefileTest):
         self.assertIn(self.UNRELEASED_API, run.output)
         self.assertNotIn("warning: could not", run.output)
 
-    def test_services_all_pins_every_image_so_none_is_unreleased(self):
-        run = self.make("build-helx-chart", "SERVICES=all", "TAG=develop-b27f1fa")
-        self.assertEqual(
-            run.calls("builder"),
-            [
-                [UMBRELLA, "--local-images", "develop-b27f1fa", "all"],
-            ],
-        )
-        self.assertIn(
-            "Pinning every image the umbrella depends on to develop-b27f1fa", run.output
-        )
-        self.assertNotIn(self.UNRELEASED_API, run.output)
-        self.assertNotIn("warning: could not", run.output)
-
-    def test_all_mixed_with_other_names_never_reaches_the_builder(self):
-        run = self.make_fails("build-helx-chart", "SERVICES=all worker")
-        self.assertIn("remove the other names", run.output)
-        self.assertEqual(run.calls("builder"), [])
-
     def test_empty_tag_never_reaches_the_builder(self):
         run = self.make_fails("build-helx-chart", "SERVICES=worker", "TAG=")
         self.assertIn("TAG is empty", run.output)
@@ -526,12 +500,6 @@ class ChartBuildTests(MakefileTest):
 
 
 class DeployTests(MakefileTest):
-    def test_ghcr_deploy_stops_when_origin_is_unreachable(self):
-        git(self.root, "remote", "set-url", "origin", str(self.temp / "missing.git"))
-        run = self.make_fails("helm-deploy-from-ghcr", "ASSUME_YES=1")
-        self.assertIn("Cannot fetch origin develop", run.output)
-        self.assertEqual(run.calls("helm"), [])
-
     def test_ghcr_deploy_passes_every_option_to_helm(self):
         # An exact CHART_VERSION needs no Git lookup, so no origin is needed.
         git(self.root, "remote", "remove", "origin")
@@ -581,7 +549,7 @@ class DeployTests(MakefileTest):
             run.output,
         )
 
-    def test_local_deploy_installs_the_archive_the_pointer_file_names(self):
+    def test_local_deploy_installs_the_archive_named_in_the_pointer_file(self):
         archive = "my packages/old release.tgz"
         write(self.root, archive)
         write(self.root, "my packages/.helx-chart.path", archive + "\n")

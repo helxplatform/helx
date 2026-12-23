@@ -5,6 +5,9 @@ appstore:
   saml:
     ASSERTION_URL: https://ai-sandbox-test.renci.org
     ENTITY_ID: https://ai-sandbox-test.renci.org
+  fetcherImage:
+    repository: containers.renci.org/helxplatform/url-fetch
+    tag: v1.0.0
   tycho:
     externalAppRegistryBranch: helx-ai-sandbox-test-azure
 appstore-prepuller:
